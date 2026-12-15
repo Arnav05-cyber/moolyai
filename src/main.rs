@@ -2,6 +2,7 @@ mod pdf;
 mod store;
 mod watcher;
 
+
 use std::env;
 use std::fs;
 use std::io;
@@ -9,15 +10,38 @@ use std::sync::Arc;
 
 use rig_agent::prelude::*;
 use rig_core::providers::gemini::{self, Gemini};
+
 use tokio::sync::RwLock;
 
 use pdf::{load_initial_pdfs, Embedder};
 use store::KnowledgeBase;
+use sqlx::postgres::{PgPoolOptions};
 use watcher::start_watcher;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
+
+    let database_url = env::var("DATABASE_URL").expect("Database url not in env");
+
+    
+
+    let connection_pool = PgPoolOptions::new()
+                            .max_connections(5)
+                            .connect(&database_url)
+                            .await;
+
+    let pool = match connection_pool {
+        Ok(pool) => {   
+            println!("Connection successful to postgree");
+            pool
+        }
+        Err(_e) => {
+            println!("Error in connecting");
+            std::process::exit(1);
+        }
+    };
+
 
     env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY not found in .env");
 
