@@ -1,7 +1,7 @@
 mod pdf;
 mod store;
 mod watcher;
-
+mod db;
 
 use std::env;
 use std::fs;
@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 
 use pdf::{load_initial_pdfs, Embedder};
 use store::KnowledgeBase;
-use sqlx::postgres::{PgPoolOptions};
+
 use watcher::start_watcher;
 
 #[tokio::main]
@@ -24,23 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let database_url = env::var("DATABASE_URL").expect("Database url not in env");
 
-    
-
-    let connection_pool = PgPoolOptions::new()
-                            .max_connections(5)
-                            .connect(&database_url)
-                            .await;
-
-    let pool = match connection_pool {
-        Ok(pool) => {   
-            println!("Connection successful to postgree");
-            pool
-        }
-        Err(_e) => {
-            println!("Error in connecting");
-            std::process::exit(1);
-        }
-    };
+    let pool = db::connections::connect_to_database(&database_url).await?;
 
 
     env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY not found in .env");
