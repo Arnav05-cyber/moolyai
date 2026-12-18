@@ -73,7 +73,15 @@ pub async fn process_pdf(
         builder = builder.document(chunk)?;
     }
 
-    Ok(builder.build().await?)
+    let embeddings = builder.build().await?;
+
+for (_, chunk_embeddings) in &embeddings {
+    for embedding in chunk_embeddings {
+        println!("Embedding dimensions: {}", embedding.vec.len());
+    }
+}
+
+Ok(embeddings)
 }
 
 pub fn is_pdf_path(path: &Path) -> bool {

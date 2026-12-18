@@ -71,8 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let provider = Gemini::from_env()?;
 
     let embedding_model: Embedder =
-        provider.embedding(gemini::EMBEDDING_001, None).erase();
-
+    provider.embedding(gemini::EMBEDDING_001, Some(1536)).erase();
     let model =
         provider.completion(gemini::completion::GEMINI_3_FLASH_PREVIEW);
 
