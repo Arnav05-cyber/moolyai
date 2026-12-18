@@ -36,7 +36,7 @@ pub async fn initialize_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-  println("Db schema initialized");
+  println!("Db schema initialized");
 
   Ok(())
 }
