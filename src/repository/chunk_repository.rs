@@ -6,6 +6,16 @@ use crate::models::chunk::Chunk;
 
 use sqlx::{PgPool, Postgres, Transaction};
 
+#[derive(Debug, sqlx::FromRow)]
+struct ChunkSearchResult {
+    id: Uuid,
+    document_id: Uuid,
+    chunk_index: i32,
+    content: String,
+    embedding: pgvector::Vector,
+    distance: f64,
+}
+
 // Insert a new chunk
 pub async fn insert_chunk(
     pool: &PgPool,
@@ -82,12 +92,18 @@ pub async fn search_similar_chunks(
     pool: &PgPool,
     query_embedding: Vec<f32>,
     limit: i64,
-) -> Result<Vec<Chunk>, sqlx::Error> {
+) -> Result<Vec<(Chunk, f64)>, sqlx::Error> {
 
     let query_vector = pgvector::Vector::from(query_embedding);
 
-    let chunks = sqlx::query_as::<_, Chunk>(
-        "SELECT *
+    let results = sqlx::query_as::<_, ChunkSearchResult>(
+        "SELECT
+            id,
+            document_id,
+            chunk_index,
+            content,
+            embedding,
+            embedding <=> $1 AS distance
          FROM chunks
          WHERE embedding <=> $1 < 0.45
          ORDER BY embedding <=> $1
@@ -98,7 +114,22 @@ pub async fn search_similar_chunks(
     .fetch_all(pool)
     .await?;
 
-    Ok(chunks)
+    let results = results
+        .into_iter()
+        .map(|result| {
+            let chunk = Chunk {
+                id: result.id,
+                document_id: result.document_id,
+                chunk_index: result.chunk_index,
+                content: result.content,
+                embedding: result.embedding,
+            };
+
+            (chunk, result.distance)
+        })
+        .collect();
+
+    Ok(results)
 }
 
 

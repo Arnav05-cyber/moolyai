@@ -111,3 +111,24 @@ pub async fn insert_document_tx(
 
     Ok(())
 }
+
+pub async fn update_document_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    document: &Document,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE documents
+         SET file_name = $1,
+             file_hash = $2,
+             updated_at = $3
+         WHERE id = $4"
+    )
+    .bind(&document.file_name)
+    .bind(&document.file_hash)
+    .bind(document.updated_at)
+    .bind(document.id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}

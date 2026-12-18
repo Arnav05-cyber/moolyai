@@ -12,22 +12,54 @@ pub async fn retrieve_relevant_chunks(
     limit: i64,
 ) -> Result<Vec<Chunk>> {
 
+    let embedding = embedding_model.embed_text(query).await?;
 
-  let embedding = embedding_model.embed_text(query).await?;
-
-  let query_embedding: Vec<f32> = embedding
+    let query_embedding: Vec<f32> = embedding
         .vec
         .into_iter()
         .map(|value| value as f32)
         .collect();
 
-
-  let chunks = chunk_repository::search_similar_chunks(
+    let results = chunk_repository::search_similar_chunks(
         pool,
         query_embedding,
         limit,
     ).await?;
 
-    Ok(chunks)
+    println!("\n========== RETRIEVAL RESULTS ==========");
 
+    let mut chunks = Vec::new();
+
+    for (chunk, distance) in results {
+
+        let similarity = 1.0 - distance;
+
+        println!(
+            "\nChunk index: {}",
+            chunk.chunk_index
+        );
+
+        println!(
+            "Document ID: {}",
+            chunk.document_id
+        );
+
+        println!(
+            "Cosine distance: {:.4}",
+            distance
+        );
+
+        println!(
+            "Cosine similarity: {:.4}",
+            similarity
+        );
+
+        println!("Content:\n{}", chunk.content);
+
+        chunks.push(chunk);
+    }
+
+    println!("\n=======================================\n");
+
+    Ok(chunks)
 }

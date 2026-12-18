@@ -1,8 +1,16 @@
+
 use std::path::Path;
 use std::time::Duration;
 
-use notify::event::{ModifyKind, RenameMode};
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify_debouncer_full::{
+    new_debouncer,
+    notify::{
+        Event, EventKind, RecursiveMode,
+        event::{ModifyKind, RenameMode},
+    },
+    DebounceEventResult,
+};
+
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 
@@ -13,99 +21,219 @@ pub fn start_watcher(
     directory: &str,
     pool: PgPool,
     embedding_model: Embedder,
-) -> notify::Result<()> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<notify::Result<Event>>();
+    let (tx, mut rx) =
+        mpsc::unbounded_channel::<DebounceEventResult>();
 
-    let mut watcher = notify::recommended_watcher(move |res| {
-        let _ = tx.send(res);
-    })?;
+    // Wait for one second of inactivity before delivering events.
+    let mut debouncer = new_debouncer(
+        Duration::from_secs(1),
+        None,
+        tx,
+    )?;
 
-    watcher.watch(Path::new(directory), RecursiveMode::NonRecursive)?;
+    debouncer.watch(
+        Path::new(directory),
+        RecursiveMode::NonRecursive,
+    )?;
 
     tokio::spawn(async move {
-        let _watcher = watcher;
+        // Keep the debouncer alive for the lifetime of this task.
+        let _debouncer = debouncer;
 
-        while let Some(res) = rx.recv().await {
-            let Ok(event) = res else {
-                eprintln!("Error in watching");
-                continue;
+        while let Some(result) = rx.recv().await {
+
+            let events = match result {
+                Ok(events) => events,
+                Err(errors) => {
+                    for error in errors {
+                        eprintln!("[Watcher error: {}]", error);
+                    }
+                    continue;
+                }
             };
 
-            match event.kind {
-                // New PDF or modified PDF
-                EventKind::Create(_)
-                | EventKind::Modify(ModifyKind::Data(_))
-                | EventKind::Modify(ModifyKind::Any)
-                | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
-                    for path in event.paths {
-                        if !is_pdf_path(&path) {
-                            continue;
-                        }
+            for debounced_event in events {
+                let event = debounced_event.event;
 
-                        // Give the filesystem time to finish writing the file
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                match event.kind {
 
-                        if !path.is_file() {
-                            continue;
-                        }
+                    // New or modified PDF
+                    EventKind::Create(_)
+                    | EventKind::Modify(ModifyKind::Data(_))
+                    | EventKind::Modify(ModifyKind::Any)
+                    | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
 
-                        match document_service::ingest_pdf(
-                            &pool,
-                            &path,
-                            &embedding_model,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                println!("[Indexed/Updated PDF: {:?}]", path);
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[Failed to index {:?}: {}]",
-                                    path, e
-                                );
-                            }
+                        for path in event.paths {
+                            handle_pdf_change(
+                                &path,
+                                &pool,
+                                &embedding_model,
+                            ).await;
                         }
                     }
-                }
 
-                // Deleted PDF or renamed-away PDF
-                EventKind::Remove(_)
-                | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                    for path in event.paths {
-                        if !is_pdf_path(&path) {
-                            continue;
-                        }
+                    // Deleted PDF or renamed-away PDF
+                    EventKind::Remove(_)
+                    | EventKind::Modify(
+                        ModifyKind::Name(RenameMode::From)
+                    ) => {
 
-                        let normalized_path = path
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                            .to_lowercase();
-
-                        match document_service::delete_document_by_path(
-                            &pool,
-                            &normalized_path,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                println!("[Removed PDF from database: {:?}]", path);
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[Failed to remove {:?}: {}]",
-                                    path, e
-                                );
-                            }
+                        for path in event.paths {
+                            handle_pdf_removal(&path, &pool).await;
                         }
                     }
-                }
 
-                _ => {}
+                    // A rename event containing both old and new paths
+                    EventKind::Modify(
+                        ModifyKind::Name(RenameMode::Both)
+                    ) => {
+
+                        if event.paths.len() >= 2 {
+                            let old_path = &event.paths[0];
+                            let new_path = &event.paths[1];
+
+                            handle_pdf_removal(
+                                old_path,
+                                &pool,
+                            ).await;
+
+                            handle_pdf_change(
+                                new_path,
+                                &pool,
+                                &embedding_model,
+                            ).await;
+                        }
+                    }
+
+                    _ => {}
+                }
             }
         }
     });
 
     Ok(())
+}
+
+
+/// Wait until the file's size and modification time stop changing.
+async fn wait_until_file_is_stable(path: &Path) -> bool {
+
+    let mut previous_state = None;
+    let mut stable_samples = 0;
+
+    for _ in 0..8 {
+
+        let metadata = match tokio::fs::metadata(path).await {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+
+        if !metadata.is_file() || metadata.len() == 0 {
+            return false;
+        }
+
+        let current_state = (
+            metadata.len(),
+            metadata.modified().ok(),
+        );
+
+        if previous_state == Some(current_state) {
+            stable_samples += 1;
+
+            // Three consecutive identical observations.
+            if stable_samples >= 2 {
+                return true;
+            }
+        } else {
+            stable_samples = 0;
+        }
+
+        previous_state = Some(current_state);
+
+        tokio::time::sleep(
+            Duration::from_millis(500)
+        ).await;
+    }
+
+    false
+}
+
+
+/// Handle a newly created or modified PDF.
+async fn handle_pdf_change(
+    path: &Path,
+    pool: &PgPool,
+    embedding_model: &Embedder,
+) {
+
+    if !is_pdf_path(path) {
+        return;
+    }
+
+    if !wait_until_file_is_stable(path).await {
+        eprintln!(
+            "[PDF not ready or unavailable: {:?}]",
+            path
+        );
+        return;
+    }
+
+    match document_service::ingest_pdf(
+        pool,
+        path,
+        embedding_model,
+    ).await {
+
+        Ok(()) => {
+            println!(
+                "[Processed PDF: {:?}]",
+                path
+            );
+        }
+
+        Err(e) => {
+            eprintln!(
+                "[Failed to process PDF {:?}: {}]",
+                path, e
+            );
+        }
+    }
+}
+
+
+/// Remove a deleted or renamed PDF from the database.
+async fn handle_pdf_removal(
+    path: &Path,
+    pool: &PgPool,
+) {
+
+    if !is_pdf_path(path) {
+        return;
+    }
+
+    let normalized_path = normalize_path(path)
+        .to_string_lossy()
+        .into_owned();
+
+    match document_service::delete_document_by_path(
+        pool,
+        &normalized_path,
+    ).await {
+
+        Ok(()) => {
+            println!(
+                "[Removed PDF from database: {:?}]",
+                path
+            );
+        }
+
+        Err(e) => {
+            eprintln!(
+                "[Failed to remove PDF {:?}: {}]",
+                path, e
+            );
+        }
+    }
 }

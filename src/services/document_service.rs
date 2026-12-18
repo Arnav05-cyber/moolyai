@@ -3,6 +3,7 @@ use anyhow::Result;
 use sqlx::PgPool;
 use uuid::Uuid;
 use std::path::Path;
+use sha2::{Digest, Sha256};
 
 use crate::models::chunk::Chunk;
 use crate::models::document::Document;
@@ -144,11 +145,13 @@ pub async fn ingest_pdf(
     embedding_model: &Embedder,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
-    // 1. Extract PDF text, chunk it and generate embeddings
-    let embeddings = process_pdf(
-        path,
-        embedding_model,
-    ).await?;
+    // 1. Read the PDF and calculate its SHA-256 hash
+    let file_bytes = tokio::fs::read(path).await?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&file_bytes);
+
+    let file_hash = format!("{:x}", hasher.finalize());
 
     // 2. Extract file information
     let file_name = path
@@ -157,32 +160,73 @@ pub async fn ingest_pdf(
         .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?
         .to_string();
 
-    // Normalize the path so ingestion and deletion use the same format
     let file_path = normalize_path(path)
         .to_string_lossy()
         .to_string();
 
-    // 3. Start database transaction
+    // 3. Check whether the document already exists
+    let existing_document =
+        document_repository::get_document_by_path(
+            &file_path,
+            pool,
+        ).await?;
+
+    // 4. Skip unchanged documents
+    if let Some(document) = &existing_document {
+        if document.file_hash.as_deref() == Some(&file_hash) {
+            println!(
+                "PDF unchanged. Skipping ingestion: {}",
+                file_name
+            );
+
+            return Ok(());
+        }
+    }
+
+    println!("New or modified PDF detected: {}", file_name);
+
+    // 5. Extract text, chunk it and generate embeddings
+    let embeddings = process_pdf(
+        path,
+        embedding_model,
+    ).await?;
+
+    // 6. Begin database transaction
     let mut tx = pool.begin().await?;
 
-    // 4. Check whether this document already exists
+    // Check again inside the transaction
     let existing_document =
         document_repository::get_document_by_path_tx(
             &mut tx,
             &file_path,
         ).await?;
 
-    // 5. Reuse existing document or create a new one
+    // 7. Update existing document or create a new one
     let document_id = match existing_document {
 
         Some(document) => {
 
-            println!("Document already exists. Updating chunks.");
+            println!("Updating existing document.");
 
-            // Delete old chunks before inserting updated chunks
+            // Delete previous chunks
             chunk_repository::delete_chunks_by_document_id_tx(
                 &mut tx,
                 &document.id,
+            ).await?;
+
+            // Update document metadata and hash
+            let updated_document = Document {
+                id: document.id,
+                file_name: file_name.clone(),
+                file_path: file_path.clone(),
+                file_hash: Some(file_hash.clone()),
+                created_at: document.created_at,
+                updated_at: chrono::Utc::now(),
+            };
+
+            document_repository::update_document_tx(
+                &mut tx,
+                &updated_document,
             ).await?;
 
             document.id
@@ -193,8 +237,8 @@ pub async fn ingest_pdf(
             let document = Document {
                 id: Uuid::new_v4(),
                 file_name: file_name.clone(),
-                file_path,
-                file_hash: None,
+                file_path: file_path.clone(),
+                file_hash: Some(file_hash.clone()),
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
             };
@@ -208,7 +252,7 @@ pub async fn ingest_pdf(
         }
     };
 
-    // 6. Insert newly generated chunks
+    // 8. Insert new chunks
     for (index, (content, chunk_embeddings)) in
         embeddings.into_iter().enumerate()
     {
@@ -238,7 +282,7 @@ pub async fn ingest_pdf(
         ).await?;
     }
 
-    // 7. Commit only after every chunk is inserted
+    // 9. Commit transaction
     tx.commit().await?;
 
     println!(
