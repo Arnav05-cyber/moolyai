@@ -1,2 +1,2 @@
 pub mod chunk;
-pub mod docuemnt;
+pub mod document;
