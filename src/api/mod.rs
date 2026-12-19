@@ -1,6 +1,9 @@
 pub mod dto;
 pub mod errors;
+pub mod jobs;
 pub mod routes;
+
+use std::time::Duration;
 
 use axum::http::{HeaderValue, Method};
 use axum::routing::{get, post};
@@ -13,16 +16,22 @@ use tower_http::trace::TraceLayer;
 use crate::runtime::RuntimeState;
 use crate::services::chat_service::ChatService;
 use crate::services::document_service::DocumentService;
+use crate::services::rag_service::RagService;
+use jobs::JobStore;
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
     pub gemini_provider: Gemini,
     pub document_service: DocumentService,
+    pub rag_service: RagService,
     pub chat_service: ChatService,
     pub runtime: RuntimeState,
+    pub jobs: JobStore,
     pub embedding_model_name: String,
     pub parser_version: i32,
+    pub backup_max_operations: usize,
+    pub shell_timeout: Duration,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -44,6 +53,7 @@ pub fn build_router(state: AppState) -> Router {
         .allow_methods([
             Method::GET,
             Method::POST,
+            Method::PUT,
             Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
@@ -53,6 +63,11 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(routes::health))
         .route("/api/chat", post(routes::chat))
+        .route("/api/chat/jobs", post(routes::start_chat_job))
+        .route("/api/chat/jobs/{id}", get(routes::get_chat_job))
+        .route("/api/approvals/{id}", post(routes::decide_approval))
+        .route("/api/backups", get(routes::list_backups))
+        .route("/api/backups/undo", post(routes::undo_last_action))
         .route(
             "/api/documents",
             get(routes::list_documents).delete(routes::clear_index),
@@ -68,9 +83,16 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_settings).patch(routes::update_settings),
         )
         .route("/api/workspace/folder", post(routes::change_watched_folder))
+        .route("/api/workspace/preview", post(routes::preview_workspace_folder))
+        .route("/api/workspace/files", get(routes::list_workspace_files))
+        .route("/api/workspace/index", post(routes::apply_index_consent))
+        .route("/api/workspace/file", get(routes::serve_workspace_file))
+        .route(
+            "/api/workspace/content",
+            get(routes::get_workspace_content).put(routes::save_workspace_content),
+        )
         .route("/api/workspace/open", post(routes::open_watched_folder))
-        .route("/api/healthz", get(routes::health))
-        // Suppress unused `delete` warning if axum routing changes
+        .route("/api/eval/run", post(routes::run_rag_eval))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

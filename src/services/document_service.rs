@@ -372,7 +372,7 @@ impl DocumentService {
     }
 
     /// Reconcile database rows under `root_dir` against the files currently on disk.
-    /// Removes ghost entries for files deleted or moved while the application was stopped.
+    /// Removes ghost entries (including legacy unnormalized paths) deleted while offline.
     pub async fn reconcile_missing_files(
         &self,
         root_dir: &Path,
@@ -388,18 +388,28 @@ impl DocumentService {
         let mut removed = 0usize;
 
         for doc in all_docs {
-            if !doc.file_path.starts_with(&root_prefix) {
+            let norm_db_path = normalize_path_str(Path::new(&doc.file_path));
+            if !norm_db_path.starts_with(&root_prefix) {
                 continue;
             }
-            if !disk_set.contains(&doc.file_path) {
-                let _guard = self.path_locks.lock_path(&doc.file_path).await;
-                // Double-check filesystem under lock before deleting.
-                if !Path::new(&doc.file_path).exists() {
+
+            // Delete if the file is missing from disk OR if this row uses a stale unnormalized path.
+            let is_unnormalized = doc.file_path != norm_db_path;
+            let missing_on_disk = !disk_set.contains(&norm_db_path);
+
+            if missing_on_disk || is_unnormalized {
+                let _guard = self.path_locks.lock_path(&norm_db_path).await;
+                if is_unnormalized || !Path::new(&norm_db_path).exists() {
                     let count =
                         document_repository::delete_document_by_id(&doc.id, &self.pool).await?;
                     if count > 0 {
                         removed += 1;
-                        warn!(file = %doc.file_name, path = %doc.file_path, "Removed stale document deleted while offline");
+                        warn!(
+                            file = %doc.file_name,
+                            path = %doc.file_path,
+                            unnormalized = is_unnormalized,
+                            "Removed stale document row"
+                        );
                     }
                 }
             }
@@ -432,13 +442,20 @@ impl DocumentService {
         Ok(document_repository::count_by_status(&self.pool).await?)
     }
 
-    pub async fn delete_document_by_id(&self, id: &Uuid) -> Result<Option<Document>> {
+    pub async fn delete_document_by_id(&self, id: &Uuid) -> Result<Option<(Document, u64)>> {
         let doc = document_repository::get_document_by_id(id, &self.pool).await?;
         if let Some(ref d) = doc {
-            document_repository::delete_document_by_id(&d.id, &self.pool).await?;
+            let (_, pruned_cache) =
+                document_repository::delete_document_deep_by_id(&d.id, &self.pool).await?;
             self.cache.invalidate_retrieval();
+            info!(
+                file = %d.file_name,
+                pruned_embedding_cache = pruned_cache,
+                "Deleted document, chunks, embeddings, and orphaned cache entries"
+            );
+            return Ok(Some((d.clone(), pruned_cache)));
         }
-        Ok(doc)
+        Ok(None)
     }
 
     #[allow(dead_code)]

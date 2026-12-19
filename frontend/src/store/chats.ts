@@ -5,6 +5,7 @@ export interface Message {
   role: "user" | "assistant";
   content: string;
   sources?: SourceItem[];
+  touchedPaths?: string[];
   effectiveQuery?: string | null;
   createdAt: number;
 }

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { PanelRightOpen } from "lucide-react";
 import type { SourceItem } from "../api/types";
 
 function formatShortLocation(source: SourceItem): string {
@@ -17,9 +18,10 @@ function formatExcerptHeader(source: SourceItem): string {
 
 interface SourceRowProps {
   sources: SourceItem[];
+  onOpenDocument?: (fileName: string, documentId: string) => void;
 }
 
-export function SourceRow({ sources }: SourceRowProps) {
+export function SourceRow({ sources, onOpenDocument }: SourceRowProps) {
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
 
   if (sources.length === 0) return null;
@@ -41,8 +43,8 @@ export function SourceRow({ sources }: SourceRowProps) {
               onClick={() => setSelectedIndex(isSelected ? null : idx)}
               className={`rounded-md border px-2.5 py-1 font-mono text-[12px] transition-colors ${
                 isSelected
-                  ? "border-[#9ab7a7] bg-[var(--color-secondary-container)] font-medium text-[var(--color-primary)]"
-                  : "border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] text-[#3f4440] hover:border-[#c9d2cc] hover:bg-[#eaeae5]"
+                  ? "border-[var(--color-primary)]/40 bg-[var(--color-secondary-container)] font-medium text-[var(--color-primary)]"
+                  : "border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] text-[var(--color-ink-secondary)] hover:bg-[var(--color-surface-hover)]"
               }`}
             >
               {formatShortLocation(src)}
@@ -57,13 +59,27 @@ export function SourceRow({ sources }: SourceRowProps) {
             <span className="font-mono text-[12px] font-medium text-[var(--color-primary)]">
               {formatExcerptHeader(activeSource)}
             </span>
-            {activeSource.similarity !== null && (
-              <span className="font-mono text-[11.5px] text-[var(--color-ink-muted)]">
-                match {(activeSource.similarity * 100).toFixed(0)}%
-              </span>
-            )}
+            <div className="flex items-center gap-3">
+              {activeSource.similarity !== null && (
+                <span className="font-mono text-[11.5px] text-[var(--color-ink-muted)]">
+                  match {(activeSource.similarity * 100).toFixed(0)}%
+                </span>
+              )}
+              {onOpenDocument && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenDocument(activeSource.file_name, activeSource.document_id)
+                  }
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--color-primary)] hover:bg-[var(--color-secondary-container)]"
+                >
+                  <PanelRightOpen className="h-3 w-3" />
+                  Open
+                </button>
+              )}
+            </div>
           </div>
-          <p className="whitespace-pre-wrap text-[13.5px] text-[#3a3f3c]">
+          <p className="whitespace-pre-wrap text-[13.5px] text-[var(--color-ink-secondary)]">
             "{activeSource.content.trim()}"
           </p>
         </div>

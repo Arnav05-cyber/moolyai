@@ -148,22 +148,61 @@ pub async fn update_document_location(
     Ok(())
 }
 
-pub async fn delete_document_by_id(id: &Uuid, pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM documents WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+/// Delete a document, cascade-delete its chunks & vectors, AND prune any orphaned
+/// entries from `embedding_cache` that are no longer referenced by any remaining chunk.
+pub async fn delete_document_deep_by_id(id: &Uuid, pool: &PgPool) -> Result<(u64, u64), sqlx::Error> {
+    let mut tx = pool.begin().await?;
 
-    Ok(result.rows_affected())
+    // Collect chunk content hashes before deleting the document.
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT content_hash
+         FROM chunks
+         WHERE document_id = $1 AND content_hash IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    // ON DELETE CASCADE removes all associated rows from `chunks` (including embeddings).
+    let deleted_docs = sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+    let mut pruned_cache = 0u64;
+    if !hashes.is_empty() {
+        pruned_cache = sqlx::query(
+            "DELETE FROM embedding_cache ec
+             WHERE ec.content_hash = ANY($1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM chunks c WHERE c.content_hash = ec.content_hash
+               )",
+        )
+        .bind(&hashes)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok((deleted_docs, pruned_cache))
+}
+
+pub async fn delete_document_by_id(id: &Uuid, pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let (deleted, _) = delete_document_deep_by_id(id, pool).await?;
+    Ok(deleted)
 }
 
 pub async fn delete_document_by_path(path: &str, pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM documents WHERE file_path = $1")
+    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM documents WHERE file_path = $1")
         .bind(path)
-        .execute(pool)
+        .fetch_optional(pool)
         .await?;
-
-    Ok(result.rows_affected())
+    match id {
+        Some(doc_id) => delete_document_by_id(&doc_id, pool).await,
+        None => Ok(0),
+    }
 }
 
 /// Delete all documents stored inside a directory prefix (used for subfolder deletion/rename).
@@ -173,12 +212,17 @@ pub async fn delete_documents_by_path_prefix(
 ) -> Result<u64, sqlx::Error> {
     let trimmed = prefix.trim_end_matches('/');
     let pattern = format!("{}/%", escape_like(trimmed));
-    let result = sqlx::query("DELETE FROM documents WHERE file_path LIKE $1 ESCAPE '\\'")
-        .bind(pattern)
-        .execute(pool)
-        .await?;
+    let ids: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM documents WHERE file_path LIKE $1 ESCAPE '\\'")
+            .bind(pattern)
+            .fetch_all(pool)
+            .await?;
 
-    Ok(result.rows_affected())
+    let mut total = 0u64;
+    for id in ids {
+        total += delete_document_by_id(&id, pool).await?;
+    }
+    Ok(total)
 }
 
 /// Clear all indexed documents, chunks, and cached embeddings (files on disk remain untouched).

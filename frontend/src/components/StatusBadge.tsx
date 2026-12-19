@@ -19,7 +19,7 @@ export function StatusBadge({ status, lastError, onRetry }: StatusBadgeProps) {
     return (
       <div className="flex items-center gap-3">
         <span className="text-[13.5px] text-[var(--color-ink-muted)]">Processing</span>
-        <div className="relative h-1.5 w-28 overflow-hidden rounded-full bg-[#e3e5e1]">
+        <div className="relative h-1.5 w-28 overflow-hidden rounded-full bg-[var(--color-surface-active)]">
           <div className="folio-progress-bar h-full w-1/2 rounded-full bg-[var(--color-primary)]" />
         </div>
       </div>

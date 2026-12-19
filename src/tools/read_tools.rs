@@ -91,7 +91,54 @@ impl Tool for ReadDocumentTool {
         let actions = self.actions.clone();
         async move {
             let text = actions.read_document(&args.path, args.max_chars.unwrap_or(12_000))?;
+            if let Ok(resolved) = actions.guard.resolve_safe(&args.path, false) {
+                actions.record_touched(&resolved).await;
+            }
             Ok(format!("<document_content path=\"{}\">\n{}\n</document_content>", args.path, text))
+        }
+    }
+}
+
+// ---------- open_document ----------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct OpenDocumentArgs {
+    /// Path relative to the workspace root (e.g. "notes/lecture.pdf" or "report.md").
+    pub path: String,
+}
+
+pub struct OpenDocumentTool {
+    pub actions: ActionService,
+}
+
+impl Tool for OpenDocumentTool {
+    const NAME: &'static str = "open_document";
+    type Args = OpenDocumentArgs;
+    type Output = String;
+    type Error = ToolMsgError;
+
+    fn description(&self) -> String {
+        "Open a file inside the Folio side-by-side preview/editor panel for the user to inspect or edit. Call this whenever the user asks to open, view, show, or edit a document.".to_string()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    fn call(
+        &self,
+        _ctx: &mut ToolContext,
+        args: Self::Args,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send {
+        let actions = self.actions.clone();
+        async move {
+            let resolved = actions.guard.resolve_safe(&args.path, false)?;
+            if !resolved.is_file() {
+                return Err(ToolMsgError(format!("File not found: {}", args.path)));
+            }
+            let rel = actions.resolve_relative(&args.path)?;
+            actions.record_touched(&resolved).await;
+            Ok(format!("Opened '{}' in the side-by-side document panel.", rel))
         }
     }
 }

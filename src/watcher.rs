@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use notify_debouncer_full::{
@@ -29,6 +31,7 @@ impl Drop for WatcherHandle {
 pub fn start_watcher(
     directory: &Path,
     document_service: DocumentService,
+    auto_index_enabled: Arc<AtomicBool>,
 ) -> Result<WatcherHandle, Box<dyn std::error::Error + Send + Sync>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<DebounceEventResult>();
 
@@ -56,11 +59,14 @@ pub fn start_watcher(
                 let event = debounced_event.event;
 
                 match event.kind {
-                    // New or modified file/folder
+                    // New or modified file/folder — respect opt-in auto_index flag!
                     EventKind::Create(_)
                     | EventKind::Modify(ModifyKind::Data(_))
                     | EventKind::Modify(ModifyKind::Any)
                     | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+                        if !auto_index_enabled.load(Ordering::Acquire) {
+                            continue;
+                        }
                         for path in event.paths {
                             if path.is_dir() {
                                 ingest_directory_tree(&path, &document_service).await;
@@ -94,15 +100,17 @@ pub fn start_watcher(
                             let old_path = &event.paths[0];
                             let new_path = &event.paths[1];
 
-                            if new_path.is_dir() {
-                                // Ingest new paths first so hash-based move detection reuses embeddings!
-                                ingest_directory_tree(new_path, &document_service).await;
-                                handle_folder_removal(old_path, &document_service).await;
-                            } else {
-                                // Ingest new path BEFORE deleting old path so move reuse works without re-embedding!
-                                if SupportedFormat::is_supported_path(new_path) {
-                                    handle_document_change(new_path, &document_service).await;
+                            if auto_index_enabled.load(Ordering::Acquire) {
+                                if new_path.is_dir() {
+                                    ingest_directory_tree(new_path, &document_service).await;
+                                    handle_folder_removal(old_path, &document_service).await;
+                                } else {
+                                    if SupportedFormat::is_supported_path(new_path) {
+                                        handle_document_change(new_path, &document_service).await;
+                                    }
+                                    handle_path_removal(old_path, &document_service).await;
                                 }
+                            } else {
                                 handle_path_removal(old_path, &document_service).await;
                             }
                         }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api/client";
-import type { SettingsResponse } from "./api/types";
+import type { PendingApproval, SettingsResponse } from "./api/types";
+import { DocumentPanel } from "./components/DocumentPanel";
 import { Sidebar, type AppView } from "./components/Sidebar";
 import {
   createThread,
@@ -10,9 +11,19 @@ import {
   type ChatThread,
   type Message,
 } from "./store/chats";
+import {
+  applyThemeMode,
+  loadThemeMode,
+  type ThemeMode,
+} from "./store/theme";
 import { ChatView } from "./views/ChatView";
 import { LibraryView } from "./views/LibraryView";
 import { SettingsView } from "./views/SettingsView";
+
+interface OpenPanelState {
+  path: string;
+  documentId?: string | null;
+}
 
 export function App() {
   const [activeView, setActiveView] = useState<AppView>("chat");
@@ -21,19 +32,43 @@ export function App() {
     () => loadThreads()[0]?.id ?? null,
   );
   const [sending, setSending] = useState(false);
+  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
-  const [watchedFolder, setWatchedFolder] = useState("C:/assistant");
+  const [watchedFolder, setWatchedFolder] = useState("C:\\assistant");
+  const [autoIndex, setAutoIndex] = useState(true);
   const [processingCount, setProcessingCount] = useState(0);
   const [failedCount, setFailedCount] = useState(0);
   const [topK, setTopK] = useState<number | undefined>(undefined);
   const [model, setModel] = useState<string | undefined>(undefined);
 
+  // Side-by-side Document Preview / Editor panel (Claude-style artifact pane)
+  const [panelDoc, setPanelDoc] = useState<OpenPanelState | null>(null);
+  const [panelRevision, setPanelRevision] = useState(0);
+
+  // Light / Dark / System theme state
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
+  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
+    applyThemeMode(loadThemeMode()),
+  );
+
+  useEffect(() => {
+    setResolvedTheme(applyThemeMode(themeMode));
+    if (themeMode !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = () => setResolvedTheme(applyThemeMode("system"));
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, [themeMode]);
+
+  const handleToggleTheme = useCallback(() => {
+    setThemeMode(resolvedTheme === "dark" ? "light" : "dark");
+  }, [resolvedTheme]);
+
   useEffect(() => {
     saveThreads(threads);
   }, [threads]);
 
-  // Periodically check local Rust RAG backend health + settings summary.
   useEffect(() => {
     let cancelled = false;
     const poll = async () => {
@@ -48,6 +83,7 @@ export function App() {
         setFailedCount(s.failed_count);
         setTopK(s.retrieval_top_k);
         setModel(s.completion_model);
+        setAutoIndex(s.auto_index);
       } catch {
         if (!cancelled) setBackendOnline(false);
       }
@@ -61,6 +97,11 @@ export function App() {
   }, []);
 
   const activeThread = threads.find((t) => t.id === activeThreadId) ?? null;
+
+  const openDocumentPanel = useCallback((path: string, documentId?: string | null) => {
+    setPanelDoc({ path, documentId: documentId ?? null });
+    setPanelRevision((r) => r + 1);
+  }, []);
 
   const handleNewChat = () => {
     setChatError(null);
@@ -124,33 +165,71 @@ export function App() {
     });
     setActiveThreadId(threadId);
     setSending(true);
+    setPendingApproval(null);
 
     try {
-      const resp = await api.chat({
+      const { job_id } = await api.startChatJob({
         message: text,
         history: priorHistory,
         top_k: topK,
         model,
       });
 
-      const assistantMsg: Message = {
-        id: crypto.randomUUID(),
-        role: "assistant",
-        content: resp.answer,
-        sources: resp.sources,
-        effectiveQuery: resp.effective_query,
-        createdAt: Date.now(),
-      };
+      while (true) {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        const job = await api.getChatJob(job_id);
 
-      setThreads((prev) =>
-        prev.map((t) =>
-          t.id === threadId
-            ? { ...t, messages: [...t.messages, assistantMsg], updatedAt: Date.now() }
-            : t,
-        ),
-      );
-      setBackendOnline(true);
+        if (job.status === "awaiting_approval" && job.pending_approval) {
+          setPendingApproval(job.pending_approval);
+          // Automatically pop open the target file in the side panel for Proposed Changes diff!
+          const firstTarget = job.pending_approval.targets[0];
+          if (firstTarget && !firstTarget.includes(":\\") && !firstTarget.includes(":/")) {
+            setPanelDoc({ path: firstTarget, documentId: null });
+          }
+          continue;
+        }
+
+        if (job.status === "running") {
+          setPendingApproval(null);
+          continue;
+        }
+
+        setPendingApproval(null);
+
+        if (job.status === "done" && job.response) {
+          const resp = job.response;
+          const assistantMsg: Message = {
+            id: crypto.randomUUID(),
+            role: "assistant",
+            content: resp.answer,
+            sources: resp.sources,
+            touchedPaths: resp.touched_paths,
+            effectiveQuery: resp.effective_query,
+            createdAt: Date.now(),
+          };
+
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.id === threadId
+                ? { ...t, messages: [...t.messages, assistantMsg], updatedAt: Date.now() }
+                : t,
+            ),
+          );
+
+          // Automatically open the latest touched/opened/edited file side-by-side!
+          if (resp.touched_paths && resp.touched_paths.length > 0) {
+            const latest = resp.touched_paths[resp.touched_paths.length - 1];
+            openDocumentPanel(latest, null);
+          }
+
+          setBackendOnline(true);
+          break;
+        }
+
+        throw new Error(job.error || "Assistant request failed");
+      }
     } catch (e) {
+      setPendingApproval(null);
       setChatError(
         e instanceof Error
           ? e.message
@@ -161,10 +240,23 @@ export function App() {
     }
   };
 
+  const handleDecideApproval = async (approvalId: string, approve: boolean) => {
+    try {
+      await api.decideApproval(approvalId, approve);
+      setPendingApproval(null);
+      if (approve && panelDoc) {
+        setPanelRevision((r) => r + 1);
+      }
+    } catch (e) {
+      setChatError(e instanceof Error ? e.message : "Failed to submit approval decision");
+    }
+  };
+
   const handleSettingsUpdated = useCallback((s: SettingsResponse) => {
     setWatchedFolder(s.watched_folder);
     setTopK(s.retrieval_top_k);
     setModel(s.completion_model);
+    setAutoIndex(s.auto_index);
     setProcessingCount(s.processing_count);
     setFailedCount(s.failed_count);
   }, []);
@@ -173,6 +265,15 @@ export function App() {
     setProcessingCount(proc);
     setFailedCount(fail);
   }, []);
+
+  const panelApprovalMatches =
+    pendingApproval &&
+    panelDoc &&
+    pendingApproval.targets.some(
+      (t) => t.toLowerCase() === panelDoc.path.toLowerCase(),
+    )
+      ? pendingApproval
+      : null;
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--color-surface)]">
@@ -183,6 +284,8 @@ export function App() {
         backendOnline={backendOnline}
         processingCount={processingCount}
         failedCount={failedCount}
+        resolvedTheme={resolvedTheme}
+        onToggleTheme={handleToggleTheme}
         onSelectView={setActiveView}
         onNewChat={handleNewChat}
         onSelectThread={handleSelectThread}
@@ -194,18 +297,26 @@ export function App() {
           <ChatView
             thread={activeThread}
             sending={sending}
+            pendingApproval={pendingApproval}
             error={chatError}
             onSend={(m) => void handleSend(m)}
+            onDecideApproval={handleDecideApproval}
+            onOpenDocument={openDocumentPanel}
           />
         )}
         {activeView === "library" && (
           <LibraryView
             watchedFolder={watchedFolder}
+            autoIndex={autoIndex}
             onCountsChange={handleCountsChange}
+            onAutoIndexChange={setAutoIndex}
+            onOpenDocument={openDocumentPanel}
           />
         )}
         {activeView === "settings" && (
           <SettingsView
+            themeMode={themeMode}
+            onThemeModeChange={setThemeMode}
             onSettingsUpdated={handleSettingsUpdated}
             onIndexCleared={() => {
               setProcessingCount(0);
@@ -214,6 +325,18 @@ export function App() {
           />
         )}
       </main>
+
+      {panelDoc && (
+        <DocumentPanel
+          filePath={panelDoc.path}
+          documentId={panelDoc.documentId}
+          revision={panelRevision}
+          pendingApproval={panelApprovalMatches}
+          onDecideApproval={handleDecideApproval}
+          onSaved={() => setPanelRevision((r) => r + 1)}
+          onClose={() => setPanelDoc(null)}
+        />
+      )}
     </div>
   );
 }

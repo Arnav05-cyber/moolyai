@@ -167,30 +167,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // HTTP API server mode for Folio Desktop App & future NestJS gateway: `cargo run -- --serve`
     if has_flag("--serve") {
-        let scan_dir = active_dir.clone();
-        let scan_service = document_service.clone();
-        tokio::spawn(async move {
-            info!(dir = ?scan_dir, "Running initial background document scan");
-            let (ing, upd, mov, skip, rem, fail) = scan_and_reconcile(&scan_dir, &scan_service).await;
-            info!(
-                ingested = ing,
-                updated = upd,
-                moved = mov,
-                skipped = skip,
-                removed = rem,
-                failed = fail,
-                "Initial background scan complete"
-            );
-        });
+        if runtime_settings.auto_index {
+            let scan_dir = active_dir.clone();
+            let scan_service = document_service.clone();
+            tokio::spawn(async move {
+                info!(dir = ?scan_dir, "Running initial background document scan (auto_index enabled)");
+                let (ing, upd, mov, skip, rem, fail) =
+                    scan_and_reconcile(&scan_dir, &scan_service).await;
+                info!(
+                    ingested = ing,
+                    updated = upd,
+                    moved = mov,
+                    skipped = skip,
+                    removed = rem,
+                    failed = fail,
+                    "Initial background scan complete"
+                );
+            });
+        } else {
+            info!(dir = ?active_dir, "auto_index is disabled; skipping automatic startup indexing");
+        }
 
         let app_state = AppState {
             pool,
             gemini_provider: provider,
             document_service,
+            rag_service,
             chat_service,
             runtime: runtime_state,
+            jobs: api::jobs::JobStore::new(),
             embedding_model_name: config.embedding_model,
             parser_version: config.parser_version,
+            backup_max_operations: config.backup_max_operations,
+            shell_timeout: config.shell_timeout,
         };
 
         let router = api::build_router(app_state);

@@ -33,6 +33,8 @@ pub struct ActionService {
     pub confirmer: Arc<dyn ConfirmationHandler>,
     pub document_service: DocumentService,
     pub shell_timeout: Duration,
+    /// Optional tracker collecting relative paths edited/created/inspected during a chat turn.
+    pub touched_paths: Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
 impl ActionService {
@@ -49,7 +51,23 @@ impl ActionService {
             confirmer,
             document_service,
             shell_timeout,
+            touched_paths: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    pub async fn record_touched(&self, abs_path: &Path) {
+        let rel = self.guard.relative_display(abs_path);
+        if rel.is_empty() {
+            return;
+        }
+        let mut list = self.touched_paths.lock().await;
+        if !list.iter().any(|p| p.eq_ignore_ascii_case(&rel)) {
+            list.push(rel);
+        }
+    }
+
+    pub async fn take_touched_paths(&self) -> Vec<String> {
+        std::mem::take(&mut *self.touched_paths.lock().await)
     }
 
     // ---------- READ-ONLY OPERATIONS ----------
@@ -123,6 +141,14 @@ impl ActionService {
         }
     }
 
+    pub fn resolve_relative(&self, path: &str) -> Result<String> {
+        let resolved = self.guard.resolve_safe(path, false)?;
+        if !resolved.exists() {
+            anyhow::bail!("File not found: {}", path);
+        }
+        Ok(self.guard.relative_display(&resolved))
+    }
+
     pub fn inspect_pdf(&self, path: &str) -> Result<PdfInfo> {
         let resolved = self.guard.resolve_safe(path, false)?;
         pdf_ops::inspect_pdf(&resolved)
@@ -194,6 +220,7 @@ impl ActionService {
         }
 
         let op_id = backup.finalize()?;
+        self.record_touched(&resolved).await;
         self.sync_after_write(&resolved).await;
         Ok(format!("Wrote '{}' (backup op: {})", rel, op_id))
     }
@@ -242,6 +269,7 @@ impl ActionService {
         }
 
         let op_id = backup.finalize()?;
+        self.record_touched(&resolved).await;
         self.sync_after_write(&resolved).await;
         Ok(format!(
             "Updated '{}' ({} replacement(s), backup op: {})",
@@ -317,6 +345,7 @@ impl ActionService {
 
         let op_id = backup.finalize()?;
         // Ingest new location first so SHA-256 move reuse preserves embeddings!
+        self.record_touched(&dst).await;
         self.sync_after_write(&dst).await;
         self.sync_after_delete(&src).await;
 
@@ -361,6 +390,7 @@ impl ActionService {
         }
         fs::copy(&src, &dst)?;
         let op_id = backup.finalize()?;
+        self.record_touched(&dst).await;
         self.sync_after_write(&dst).await;
         Ok(format!(
             "Copied '{}' -> '{}' (backup op: {})",
@@ -439,6 +469,7 @@ impl ActionService {
         };
 
         let op_id = backup.finalize()?;
+        self.record_touched(&output_path).await;
         self.sync_after_write(&output_path).await;
         Ok(format!("{} -> '{}' (backup op: {})", message, out_rel, op_id))
     }
@@ -608,18 +639,35 @@ impl ActionService {
             anyhow::bail!("Working directory does not exist: {:?}", resolved_cwd);
         }
 
+        // Guard against the LLM repeating the executable name as args[0] (e.g. `grep grep -n ...`).
+        let deduped_args: Vec<String> = if !use_shell
+            && !args.is_empty()
+            && args[0].eq_ignore_ascii_case(program.trim())
+        {
+            args[1..].to_vec()
+        } else {
+            args.to_vec()
+        };
+
+        let cwd_rel = self.guard.relative_display(&resolved_cwd);
+        let cwd_label = if cwd_rel.is_empty() {
+            self.guard.root().to_string_lossy().to_string()
+        } else {
+            cwd_rel
+        };
+
         let cmd_display = if use_shell {
             format!("[shell] {}", program)
-        } else if args.is_empty() {
+        } else if deduped_args.is_empty() {
             program.to_string()
         } else {
-            format!("{} {}", program, args.join(" "))
+            format!("{} {}", program, deduped_args.join(" "))
         };
 
         let plan = ActionPlan {
             tool: "run_command".to_string(),
-            summary: format!("Execute command inside '{}'", self.guard.relative_display(&resolved_cwd)),
-            targets: vec![self.guard.root().to_string_lossy().to_string()],
+            summary: format!("Execute command inside '{}'", cwd_label),
+            targets: vec![cwd_label],
             preview: format!(
                 "Command: {}\nWorking Dir: {:?}\nTimeout: {}s\n(Sensitive env vars such as API keys & DATABASE_URL are stripped.)",
                 cmd_display,
@@ -631,9 +679,14 @@ impl ActionService {
         self.require_approval(&plan).await?;
 
         info!(command = %cmd_display, cwd = ?resolved_cwd, "Executing approved sandboxed command");
-        let output =
-            shell_ops::run_sandboxed_command(program, args, use_shell, &resolved_cwd, self.shell_timeout)
-                .await?;
+        let output = shell_ops::run_sandboxed_command(
+            program,
+            &deduped_args,
+            use_shell,
+            &resolved_cwd,
+            self.shell_timeout,
+        )
+        .await?;
 
         self.backups.append_audit(&format!(
             "[{}] SHELL exit={:?} timeout={} cmd=\"{}\"",

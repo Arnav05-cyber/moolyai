@@ -1,13 +1,23 @@
 import type {
   ActionAck,
+  BackupItem,
+  ChatJobResponse,
+  ChatJobStart,
   ChatRequest,
   ChatResponse,
   ClearIndexResponse,
+  DeleteDocumentResponse,
+  DocumentDetail,
   DocumentSummary,
+  EvalSummary,
+  FolderPreview,
   HealthResponse,
   SettingsResponse,
+  UndoResponse,
   UpdateSettingsRequest,
   UploadResponse,
+  WorkspaceContent,
+  WorkspaceFileEntry,
   WorkspaceFolderResponse,
 } from "./types";
 
@@ -49,6 +59,28 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  startChatJob: (payload: ChatRequest) =>
+    request<ChatJobStart>("/api/chat/jobs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getChatJob: (jobId: string) =>
+    request<ChatJobResponse>(`/api/chat/jobs/${encodeURIComponent(jobId)}`),
+
+  decideApproval: (approvalId: string, approve: boolean) =>
+    request<ActionAck>(`/api/approvals/${encodeURIComponent(approvalId)}`, {
+      method: "POST",
+      body: JSON.stringify({ approve }),
+    }),
+
+  listBackups: () => request<BackupItem[]>("/api/backups"),
+
+  undoLastAction: () =>
+    request<UndoResponse>("/api/backups/undo", {
+      method: "POST",
+    }),
+
   listDocuments: (params?: { q?: string; status?: string; file_type?: string }) => {
     const qs = new URLSearchParams();
     if (params?.q?.trim()) qs.set("q", params.q.trim());
@@ -74,8 +106,11 @@ export const api = {
       method: "POST",
     }),
 
+  getDocument: (id: string) =>
+    request<DocumentDetail>(`/api/documents/${encodeURIComponent(id)}`),
+
   deleteDocument: (id: string, deleteFile = false) =>
-    request<ActionAck>(
+    request<DeleteDocumentResponse>(
       `/api/documents/${encodeURIComponent(id)}?delete_file=${deleteFile}`,
       { method: "DELETE" },
     ),
@@ -93,10 +128,44 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  previewFolder: (path: string) =>
+    request<FolderPreview>("/api/workspace/preview", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+
   changeWatchedFolder: (path: string) =>
     request<WorkspaceFolderResponse>("/api/workspace/folder", {
       method: "POST",
       body: JSON.stringify({ path }),
+    }),
+
+  listWorkspaceFiles: () => request<WorkspaceFileEntry[]>("/api/workspace/files"),
+
+  applyIndexConsent: (mode: "all" | "selected" | "off", paths: string[] = []) =>
+    request<ActionAck>("/api/workspace/index", {
+      method: "POST",
+      body: JSON.stringify({ mode, paths }),
+    }),
+
+  getWorkspaceContent: (path: string) =>
+    request<WorkspaceContent>(`/api/workspace/content?path=${encodeURIComponent(path)}`),
+
+  saveWorkspaceContent: (path: string, content: string) =>
+    request<ActionAck>("/api/workspace/content", {
+      method: "PUT",
+      body: JSON.stringify({ path, content }),
+    }),
+
+  workspaceFileUrl: (path: string, cacheBust?: number) => {
+    const base = `${API_BASE}/api/workspace/file?path=${encodeURIComponent(path)}`;
+    return cacheBust ? `${base}&v=${cacheBust}` : base;
+  },
+
+  runEval: (payload: { dataset_path?: string; top_k?: number }) =>
+    request<EvalSummary>("/api/eval/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   openWatchedFolder: () =>

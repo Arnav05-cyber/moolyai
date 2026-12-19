@@ -13,11 +13,19 @@ export async function pickFolderNative(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+export function normalizeOsPath(path: string): string {
+  // Windows Explorer treats `/` as a CLI switch and falls back to Documents if given `C:/assistant`.
+  if (typeof navigator !== "undefined" && /win/i.test(navigator.userAgent)) {
+    return path.replace(/^\\\\\?\\/, "").replace(/\//g, "\\");
+  }
+  return path;
+}
+
 export async function openFolderNative(path: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   try {
     const { openPath } = await import("@tauri-apps/plugin-opener");
-    await openPath(path);
+    await openPath(normalizeOsPath(path));
     return true;
   } catch {
     return false;

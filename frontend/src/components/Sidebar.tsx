@@ -1,4 +1,4 @@
-import { FolderOpen, Plus, Settings, Trash2 } from "lucide-react";
+import { FolderOpen, Moon, Plus, Settings, Sun, Trash2 } from "lucide-react";
 import type { ChatThread } from "../store/chats";
 
 export type AppView = "chat" | "library" | "settings";
@@ -10,6 +10,8 @@ interface SidebarProps {
   backendOnline: boolean | null;
   processingCount: number;
   failedCount: number;
+  resolvedTheme: "light" | "dark";
+  onToggleTheme: () => void;
   onSelectView: (view: AppView) => void;
   onNewChat: () => void;
   onSelectThread: (id: string) => void;
@@ -23,6 +25,8 @@ export function Sidebar({
   backendOnline,
   processingCount,
   failedCount,
+  resolvedTheme,
+  onToggleTheme,
   onSelectView,
   onNewChat,
   onSelectThread,
@@ -37,7 +41,7 @@ export function Sidebar({
           onClick={() => onSelectView("chat")}
           className="flex items-center gap-2 text-left text-[17px] font-semibold tracking-tight text-[var(--color-ink)] transition-opacity hover:opacity-80"
         >
-          <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-[var(--color-primary)] text-[12px] font-bold text-white">
+          <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-[var(--color-primary-btn)] text-[12px] font-bold text-white">
             F
           </span>
           <span>Folio</span>
@@ -46,7 +50,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={onNewChat}
-          className="mt-4 flex w-full items-center gap-2 rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] px-3 py-2 text-[13.5px] font-medium text-[var(--color-ink)] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors hover:border-[#cfcfc7] hover:bg-[#fcfcfb]"
+          className="mt-4 flex w-full items-center gap-2 rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] px-3 py-2 text-[13.5px] font-medium text-[var(--color-ink)] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors hover:bg-[var(--color-surface-hover)]"
         >
           <Plus className="h-4 w-4 text-[var(--color-ink-muted)]" />
           New chat
@@ -65,7 +69,7 @@ export function Sidebar({
                   className={`group flex items-center rounded-lg transition-colors ${
                     isActive
                       ? "bg-[var(--color-surface-active)] text-[var(--color-ink)]"
-                      : "text-[#3f4440] hover:bg-[#eaeae4]"
+                      : "text-[var(--color-ink-secondary)] hover:bg-[var(--color-surface-hover)]"
                   }`}
                 >
                   <button
@@ -84,7 +88,7 @@ export function Sidebar({
                       e.stopPropagation();
                       onDeleteThread(thread.id);
                     }}
-                    className="mr-1.5 hidden rounded p-1 text-[var(--color-ink-muted)] hover:bg-[#deded8] hover:text-[var(--color-error)] group-hover:block"
+                    className="mr-1.5 hidden rounded p-1 text-[var(--color-ink-muted)] hover:bg-[var(--color-surface-active)] hover:text-[var(--color-error)] group-hover:block"
                     aria-label={`Delete chat ${thread.title}`}
                     title="Delete chat"
                   >
@@ -106,7 +110,7 @@ export function Sidebar({
             className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-[13.5px] transition-colors ${
               activeView === "library"
                 ? "bg-[var(--color-surface-active)] font-medium text-[var(--color-ink)]"
-                : "text-[#3f4440] hover:bg-[#eaeae4]"
+                : "text-[var(--color-ink-secondary)] hover:bg-[var(--color-surface-hover)]"
             }`}
           >
             <span className="flex items-center gap-2.5">
@@ -128,7 +132,7 @@ export function Sidebar({
             className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-[13.5px] transition-colors ${
               activeView === "settings"
                 ? "bg-[var(--color-surface-active)] font-medium text-[var(--color-ink)]"
-                : "text-[#3f4440] hover:bg-[#eaeae4]"
+                : "text-[var(--color-ink-secondary)] hover:bg-[var(--color-surface-hover)]"
             }`}
           >
             <Settings className="h-4 w-4 text-[var(--color-secondary)]" />
@@ -136,24 +140,40 @@ export function Sidebar({
           </button>
         </div>
 
-        {/* Subtle local API connection indicator */}
-        <div className="mt-2.5 flex items-center gap-2 px-3 text-[11.5px] text-[var(--color-ink-muted)]">
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              backendOnline === true
-                ? "bg-[var(--color-primary)]"
+        {/* Status + quick theme toggle */}
+        <div className="mt-2.5 flex items-center justify-between px-3 text-[11.5px] text-[var(--color-ink-muted)]">
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                backendOnline === true
+                  ? "bg-[var(--color-primary)]"
+                  : backendOnline === false
+                    ? "bg-[var(--color-error)]"
+                    : "bg-[var(--color-outline)]"
+              }`}
+            />
+            <span>
+              {backendOnline === true
+                ? "Local RAG connected"
                 : backendOnline === false
-                  ? "bg-[var(--color-error)]"
-                  : "bg-[#b0b5b1]"
-            }`}
-          />
-          <span>
-            {backendOnline === true
-              ? "Local RAG connected"
-              : backendOnline === false
-                ? "RAG service offline"
-                : "Connecting…"}
-          </span>
+                  ? "RAG service offline"
+                  : "Connecting…"}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="rounded-md p-1 text-[var(--color-ink-muted)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
+            aria-label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            title={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          >
+            {resolvedTheme === "dark" ? (
+              <Sun className="h-3.5 w-3.5" />
+            ) : (
+              <Moon className="h-3.5 w-3.5" />
+            )}
+          </button>
         </div>
       </div>
     </aside>

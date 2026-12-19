@@ -60,7 +60,7 @@ impl AppConfig {
                     .parse::<f64>()
                     .map_err(|e| format!("Invalid MAX_COSINE_DISTANCE '{}': {}", v, e))?,
             ),
-            Err(_) => Some(0.65),
+            Err(_) => Some(0.48),
         };
 
         Ok(Self {

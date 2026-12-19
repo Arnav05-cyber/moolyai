@@ -5,6 +5,7 @@
 @import "@fontsource/inter/700.css";
 @import "@fontsource/jetbrains-mono/400.css";
 @import "@fontsource/jetbrains-mono/500.css";
+@import "katex/dist/katex.min.css";
 
 @theme {
   --color-primary: #013a20;
@@ -17,16 +18,46 @@
   --color-surface: #fafafa;
   --color-surface-container: #f2f2ee;
   --color-surface-active: #e8e8e3;
+  --color-surface-hover: #eaeae4;
   --color-surface-bright: #ffffff;
+  --color-surface-code: #f4f4f0;
   --color-outline: #737a75;
   --color-outline-variant: #e2e2dc;
   --color-error: #ba1a1a;
   --color-error-container: #fceaea;
   --color-ink: #1c1d1a;
+  --color-ink-secondary: #3a3f3c;
   --color-ink-muted: #5a5f5b;
+  --color-primary-btn: #013a20;
+  --color-primary-btn-hover: #0a4d2f;
 
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root[data-theme="dark"] {
+  --color-primary: #52b788;
+  --color-primary-hover: #6cc99e;
+  --color-primary-container: #1d4431;
+  --color-primary-btn: #1b5e3f;
+  --color-primary-btn-hover: #23744e;
+  --color-secondary: #8ea396;
+  --color-secondary-container: #1b3126;
+  --color-tertiary: #c98a7c;
+  --color-tertiary-container: #402620;
+  --color-surface: #141614;
+  --color-surface-container: #1a1d1a;
+  --color-surface-active: #252a25;
+  --color-surface-hover: #212521;
+  --color-surface-bright: #1e221e;
+  --color-surface-code: #161916;
+  --color-outline: #6c7570;
+  --color-outline-variant: #2d332d;
+  --color-error: #f28b82;
+  --color-error-container: #3a1f1e;
+  --color-ink: #eceee9;
+  --color-ink-secondary: #c9cec8;
+  --color-ink-muted: #939a94;
 }
 
 @layer base {
@@ -91,17 +122,19 @@
   border: 1px solid var(--color-outline-variant);
   border-radius: 5px;
   padding: 0.1rem 0.35rem;
+  color: var(--color-ink);
 }
 
 .folio-prose pre {
   font-family: var(--font-mono);
   font-size: 0.82rem;
-  background: #f4f4f0;
+  background: var(--color-surface-code);
   border: 1px solid var(--color-outline-variant);
   border-radius: 8px;
   padding: 0.85rem 1rem;
   overflow-x: auto;
   margin: 0.75rem 0;
+  color: var(--color-ink);
 }
 
 .folio-prose pre code {
@@ -136,6 +169,10 @@
   color: var(--color-ink-muted);
 }
 
+.folio-prose .katex {
+  color: var(--color-ink);
+}
+
 /* Indeterminate subtle progress bar for processing docs */
 @keyframes folio-progress {
   0% { transform: translateX(-100%); }
@@ -155,9 +192,9 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d7d7d0;
+  background: var(--color-outline-variant);
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #bcbcb3;
+  background: var(--color-outline);
 }
