@@ -1,0 +1,6 @@
+ALTER TABLE documents
+    ADD COLUMN IF NOT EXISTS file_type TEXT;
+
+ALTER TABLE chunks
+    ADD COLUMN IF NOT EXISTS section_label TEXT,
+    ADD COLUMN IF NOT EXISTS heading TEXT;

@@ -1,7 +1,7 @@
-
-mod pdf;
 mod db;
+mod extractors;
 mod models;
+mod processing;
 mod repository;
 mod services;
 mod watcher;
@@ -9,13 +9,29 @@ mod watcher;
 use std::env;
 use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 
 use rig_agent::prelude::*;
 use rig_core::providers::gemini::{self, Gemini};
 
-use pdf::{is_pdf_path, Embedder};
-use services::document_service::ingest_pdf;
+use extractors::SupportedFormat;
+use processing::embedder::Embedder;
+use services::document_service::ingest_document;
 use services::rag_service::retrieve_relevant_chunks;
+
+fn collect_supported_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.is_dir() {
+            collect_supported_files(&path, out)?;
+        } else if path.is_file() && SupportedFormat::is_supported_path(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
 
 fn should_use_rag(question: &str) -> bool {
     let question = question
@@ -50,71 +66,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     dotenvy::dotenv().ok();
 
     // 1. Connect to PostgreSQL
-    let database_url =
-        env::var("DATABASE_URL").expect("DATABASE_URL not found in .env");
+    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL not found in .env");
 
     let pool = db::connections::connect_to_database(&database_url).await?;
 
     println!("Connected to PostgreSQL!");
 
     // 2. Run database migrations
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
 
     println!("Migrations completed!");
 
     // 3. Initialize Gemini
-    env::var("GEMINI_API_KEY")
-        .expect("GEMINI_API_KEY not found in .env");
+    env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY not found in .env");
 
     let provider = Gemini::from_env()?;
 
-    let embedding_model: Embedder =
-    provider.embedding(gemini::EMBEDDING_001, Some(1536)).erase();
-    let model =
-        provider.completion(gemini::completion::GEMINI_3_FLASH_PREVIEW);
+    let embedding_model: Embedder = provider
+        .embedding(gemini::EMBEDDING_001, Some(1536))
+        .erase();
+    let model = provider.completion(gemini::completion::GEMINI_3_FLASH_PREVIEW);
 
     // 4. Set up document directory
     let directory = "C:/assistant";
 
     fs::create_dir_all(directory)?;
 
-    // 5. Start filesystem watcher
-    watcher::start_watcher(
-        directory,
-        pool.clone(),
-        embedding_model.clone(),
-    )?;
+    // 5. Start recursive filesystem watcher
+    watcher::start_watcher(directory, pool.clone(), embedding_model.clone())?;
 
-    println!("Filesystem watcher started!");
+    println!("Recursive filesystem watcher started!");
 
-    // 6. Scan and ingest existing PDFs
-    println!("\nScanning for PDFs...");
+    // 6. Recursively scan and ingest existing supported documents
+    println!("\nScanning for supported documents (PDF, DOCX, TXT, MD, PPTX, HTML, XLSX, CSV)...");
 
-    let mut ingested_count = 0;
+    let mut files = Vec::new();
+    collect_supported_files(Path::new(directory), &mut files)?;
+    files.sort();
 
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
+    let mut ingested_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut failed_count = 0usize;
 
-        if !path.is_file() || !is_pdf_path(&path) {
-            continue;
+    for path in &files {
+        match ingest_document(&pool, path, &embedding_model).await {
+            Ok(true) => ingested_count += 1,
+            Ok(false) => skipped_count += 1,
+            Err(e) => {
+                failed_count += 1;
+                eprintln!("Warning: Failed to ingest {:?}: {}", path, e);
+            }
         }
-
-        println!("\nIngesting: {:?}", path);
-
-        ingest_pdf(&pool, &path, &embedding_model).await?;
-
-        ingested_count += 1;
     }
 
     println!(
-        "\nPDF ingestion completed. Processed {} PDF(s).",
-        ingested_count
+        "\nDocument scan completed: {} ingested/updated, {} unchanged, {} failed ({} total).",
+        ingested_count,
+        skipped_count,
+        failed_count,
+        files.len()
     );
 
     println!("\nDesktop RAG Assistant is ready!");
-    println!("You can add, modify, or delete PDFs in C:/assistant.");
+    println!("You can add, modify, rename, or delete supported documents anywhere inside C:/assistant.");
     println!("Type 'exit' to quit.");
 
     // 7. Chat loop
@@ -138,27 +152,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         // 8. Retrieve document context only when needed
         let context = if should_use_rag(question) {
-            let chunks = retrieve_relevant_chunks(
-                &pool,
-                &embedding_model,
-                question,
-                5,
-            )
-            .await?;
+            let chunks = retrieve_relevant_chunks(&pool, &embedding_model, question, 5).await?;
 
             println!("\nRetrieved {} relevant chunks.", chunks.len());
 
             if chunks.is_empty() {
-                "No relevant information was retrieved from the user's documents."
-                    .to_string()
+                "No relevant information was retrieved from the user's documents.".to_string()
             } else {
                 chunks
                     .iter()
                     .enumerate()
                     .map(|(index, chunk)| {
+                        let meta = match (&chunk.section_label, &chunk.heading) {
+                            (Some(s), Some(h)) => format!(" ({} | {})", s, h),
+                            (Some(s), None) => format!(" ({})", s),
+                            (None, Some(h)) => format!(" ({})", h),
+                            (None, None) => String::new(),
+                        };
                         format!(
-                            "Document Chunk {}:\n{}",
+                            "Document Chunk {}{}:\n{}",
                             index + 1,
+                            meta,
                             chunk.content
                         )
                     })
@@ -168,8 +182,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         } else {
             println!("\nConversational message detected. Skipping RAG retrieval.");
 
-            "No document retrieval was performed for this conversational message."
-                .to_string()
+            "No document retrieval was performed for this conversational message.".to_string()
         };
 
         // 9. Build the assistant
@@ -221,7 +234,7 @@ Follow these rules:
 
 You are a general-purpose desktop assistant with access to the
 user's document knowledge base.
-"#
+"#,
             )
             .build();
 
@@ -236,8 +249,7 @@ User's question:
 
 {}
 "#,
-            context,
-            question
+            context, question
         );
 
         // 11. Generate response
