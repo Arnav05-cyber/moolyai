@@ -1,225 +1,356 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::cache::RagCache;
+use crate::config::AppConfig;
 use crate::extractors::{extract_from_bytes, SupportedFormat};
 use crate::models::chunk::Chunk;
 use crate::models::document::Document;
 use crate::processing::chunker::chunk_document;
-use crate::processing::embedder::{embed_texts, Embedder};
+use crate::processing::embedder::{embed_texts_cached, Embedder, EmbedderSettings};
 use crate::processing::normalizer::normalize_document;
 use crate::repository::{chunk_repository, document_repository};
 
-const DEFAULT_CHUNK_SIZE: usize = 1500;
-const DEFAULT_CHUNK_OVERLAP: usize = 200;
-
-pub fn normalize_path(path: &Path) -> PathBuf {
-    PathBuf::from(path.to_string_lossy().replace('\\', "/").to_lowercase())
+/// Per-normalized-path async mutex map that prevents concurrent watcher/scan
+/// events from racing on or double-embedding the same file.
+#[derive(Default)]
+pub struct PathLocks {
+    inner: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
-// Register a document if it does not already exist
-pub async fn register_document(pool: &PgPool, document: &Document) -> Result<()> {
-    let existing_document =
-        document_repository::get_document_by_path(&document.file_path, pool).await?;
-
-    match existing_document {
-        Some(_) => {
-            println!("Document already exists!");
-        }
-        None => {
-            document_repository::insert_document(pool, document).await?;
-        }
+impl PathLocks {
+    pub async fn lock_path(&self, normalized_path: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut map = self.inner.lock().await;
+            map.entry(normalized_path.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        mutex.lock_owned().await
     }
-
-    Ok(())
 }
 
-// Delete a document using its UUID
-pub async fn delete_document(pool: &PgPool, document_id: &Uuid) -> Result<()> {
-    let existing_document = document_repository::get_document_by_id(document_id, pool).await?;
-
-    match existing_document {
-        Some(document) => {
-            document_repository::delete_document_by_id(&document.id, pool).await?;
-            println!("Document deleted successfully!");
-        }
-        None => {
-            println!("Document does not exist.");
-        }
-    }
-
-    Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Ingested,
+    Updated,
+    Moved,
+    Skipped,
 }
 
-// Delete a document using its file path
-pub async fn delete_document_by_path(pool: &PgPool, document_file_path: &str) -> Result<()> {
-    let existing_document =
-        document_repository::get_document_by_path(document_file_path, pool).await?;
-
-    match existing_document {
-        Some(document) => {
-            document_repository::delete_document_by_id(&document.id, pool).await?;
-            println!("Deleted document: {}", document.file_name);
-        }
-        None => {
-            println!("No document found at path: {}", document_file_path);
-        }
-    }
-
-    Ok(())
+#[derive(Clone)]
+pub struct DocumentService {
+    pool: PgPool,
+    embedder: Embedder,
+    embedder_settings: EmbedderSettings,
+    cache: Arc<RagCache>,
+    path_locks: Arc<PathLocks>,
+    chunk_size: usize,
+    chunk_overlap: usize,
+    parser_version: i32,
 }
 
-// Retrieve all documents
-pub async fn get_all_documents(pool: &PgPool) -> Result<Vec<Document>> {
-    let documents = document_repository::get_all_documents(pool).await?;
-    Ok(documents)
-}
-
-// Retrieve a document using its UUID
-pub async fn get_document_by_id(pool: &PgPool, document_id: &Uuid) -> Result<Option<Document>> {
-    let document = document_repository::get_document_by_id(document_id, pool).await?;
-    Ok(document)
-}
-
-/// Ingest any supported document format through the unified extraction, normalization,
-/// chunking, embedding, and transactional persistence pipeline.
-pub async fn ingest_document(
-    pool: &PgPool,
-    path: &Path,
-    embedding_model: &Embedder,
-) -> Result<bool> {
-    let format = SupportedFormat::from_path(path)
-        .ok_or_else(|| anyhow::anyhow!("Unsupported or ignored file: {:?}", path))?;
-
-    // 1. Read file once and compute its SHA-256 hash
-    let file_bytes = tokio::fs::read(path).await?;
-    let mut hasher = Sha256::new();
-    hasher.update(&file_bytes);
-    let file_hash = format!("{:x}", hasher.finalize());
-
-    // 2. Extract file metadata
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?
-        .to_string();
-
-    let file_path = normalize_path(path).to_string_lossy().to_string();
-    let file_type = format.as_str().to_string();
-
-    // 3. Skip unchanged documents
-    let existing_document = document_repository::get_document_by_path(&file_path, pool).await?;
-    if let Some(document) = &existing_document {
-        if document.file_hash.as_deref() == Some(&file_hash) {
-            println!("Unchanged ({}). Skipping: {}", file_type, file_name);
-            return Ok(false);
-        }
-    }
-
-    println!("New or modified {} detected: {}", file_type.to_uppercase(), file_name);
-
-    // 4. Extract, normalize, and chunk off the async runtime thread pool
-    let processed_chunks = tokio::task::spawn_blocking(move || -> Result<_> {
-        let extracted = extract_from_bytes(format, &file_bytes)?;
-        let normalized = normalize_document(extracted);
-        if normalized.is_empty() {
-            anyhow::bail!("No extractable text remained after normalization");
-        }
-        Ok(chunk_document(
-            &normalized,
-            DEFAULT_CHUNK_SIZE,
-            DEFAULT_CHUNK_OVERLAP,
-        ))
-    })
-    .await??;
-
-    if processed_chunks.is_empty() {
-        anyhow::bail!("Document produced zero chunks: {}", file_name);
-    }
-
-    println!(
-        "Extracted {} chunk(s) from {} ({})",
-        processed_chunks.len(),
-        file_name,
-        file_type
-    );
-
-    // 5. Generate embeddings in bounded batches
-    let texts: Vec<String> = processed_chunks.iter().map(|c| c.content.clone()).collect();
-    let embeddings = embed_texts(embedding_model, &texts).await?;
-
-    if embeddings.len() != processed_chunks.len() {
-        anyhow::bail!(
-            "Embedding count mismatch for {}: got {}, expected {}",
-            file_name,
-            embeddings.len(),
-            processed_chunks.len()
-        );
-    }
-
-    // 6. Transactionally upsert document metadata and replace chunks
-    let mut tx = pool.begin().await?;
-
-    let existing_document = document_repository::get_document_by_path_tx(&mut tx, &file_path).await?;
-
-    let document_id = match existing_document {
-        Some(document) => {
-            println!("Updating existing document: {}", file_name);
-            chunk_repository::delete_chunks_by_document_id_tx(&mut tx, &document.id).await?;
-
-            let updated_document = Document {
-                id: document.id,
-                file_name: file_name.clone(),
-                file_path: file_path.clone(),
-                file_hash: Some(file_hash),
-                file_type: Some(file_type),
-                created_at: document.created_at,
-                updated_at: chrono::Utc::now(),
-            };
-
-            document_repository::update_document_tx(&mut tx, &updated_document).await?;
-            document.id
-        }
-        None => {
-            let document = Document {
-                id: Uuid::new_v4(),
-                file_name: file_name.clone(),
-                file_path: file_path.clone(),
-                file_hash: Some(file_hash),
-                file_type: Some(file_type),
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            };
-
-            document_repository::insert_document_tx(&mut tx, &document).await?;
-            document.id
-        }
-    };
-
-    for (index, (processed, vector)) in processed_chunks
-        .into_iter()
-        .zip(embeddings.into_iter())
-        .enumerate()
-    {
-        let chunk = Chunk {
-            id: Uuid::new_v4(),
-            document_id,
-            chunk_index: index as i32,
-            content: processed.content,
-            section_label: processed.section_label,
-            heading: processed.heading,
-            embedding: pgvector::Vector::from(vector),
+impl DocumentService {
+    pub fn new(
+        pool: PgPool,
+        embedder: Embedder,
+        config: &AppConfig,
+        cache: Arc<RagCache>,
+        path_locks: Arc<PathLocks>,
+    ) -> Self {
+        let embedder_settings = EmbedderSettings {
+            model_name: config.embedding_model.clone(),
+            expected_dim: config.embedding_dim as usize,
+            batch_size: config.embedding_batch_size,
+            max_retries: config.embedding_max_retries,
         };
 
-        chunk_repository::insert_chunk_tx(&mut tx, &chunk).await?;
+        Self {
+            pool,
+            embedder,
+            embedder_settings,
+            cache,
+            path_locks,
+            chunk_size: config.chunk_size,
+            chunk_overlap: config.chunk_overlap,
+            parser_version: config.parser_version,
+        }
     }
 
-    tx.commit().await?;
+    pub async fn ingest_document(&self, path: &Path) -> Result<IngestOutcome> {
+        let format = SupportedFormat::from_path(path)
+            .ok_or_else(|| anyhow::anyhow!("Unsupported or ignored file: {:?}", path))?;
 
-    println!("Ingestion completed: {}", file_name);
+        let file_path = normalize_path_str(path);
+        let _guard = self.path_locks.lock_path(&file_path).await;
 
-    Ok(true)
+        // 1. Read file once and compute its SHA-256 hash.
+        let file_bytes = tokio::fs::read(path).await?;
+        let mut hasher = Sha256::new();
+        hasher.update(&file_bytes);
+        let file_hash = format!("{:x}", hasher.finalize());
+
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid file name: {:?}", path))?
+            .to_string();
+        let file_type = format.as_str().to_string();
+
+        // 2. Skip unchanged documents ONLY when both content hash and parser_version match.
+        let existing_at_path =
+            document_repository::get_document_by_path(&file_path, &self.pool).await?;
+        if let Some(document) = &existing_at_path {
+            if document.file_hash.as_deref() == Some(&file_hash)
+                && document.parser_version == Some(self.parser_version)
+            {
+                debug!(file = %file_name, file_type = %file_type, "Document unchanged; skipping");
+                return Ok(IngestOutcome::Skipped);
+            }
+        }
+
+        // 3. Detect moved/renamed files by SHA-256 hash so we reuse existing chunks/embeddings!
+        if existing_at_path.is_none() {
+            let hash_matches =
+                document_repository::find_documents_by_hash(&file_hash, &self.pool).await?;
+            for candidate in hash_matches {
+                if candidate.parser_version == Some(self.parser_version)
+                    && !Path::new(&candidate.file_path).exists()
+                {
+                    document_repository::update_document_location(
+                        &self.pool,
+                        &candidate.id,
+                        &file_name,
+                        &file_path,
+                        Some(&file_type),
+                    )
+                    .await?;
+                    self.cache.invalidate_retrieval();
+                    info!(
+                        old_path = %candidate.file_path,
+                        new_path = %file_path,
+                        "Reused embeddings for moved/renamed document"
+                    );
+                    return Ok(IngestOutcome::Moved);
+                }
+            }
+        }
+
+        info!(
+            file = %file_name,
+            file_type = %file_type,
+            action = if existing_at_path.is_some() { "update" } else { "insert" },
+            "Processing document"
+        );
+
+        // 4. Extract, normalize, and chunk off the async runtime thread pool.
+        let chunk_size = self.chunk_size;
+        let chunk_overlap = self.chunk_overlap;
+        let processed_chunks = tokio::task::spawn_blocking(move || -> Result<_> {
+            let extracted = extract_from_bytes(format, &file_bytes)?;
+            let normalized = normalize_document(extracted);
+            if normalized.is_empty() {
+                anyhow::bail!("No extractable text remained after normalization");
+            }
+            Ok(chunk_document(&normalized, chunk_size, chunk_overlap))
+        })
+        .await??;
+
+        if processed_chunks.is_empty() {
+            anyhow::bail!("Document produced zero chunks: {}", file_name);
+        }
+
+        // 5. Generate embeddings with persistent PostgreSQL cache reuse + retry/backoff.
+        let texts: Vec<String> = processed_chunks.iter().map(|c| c.content.clone()).collect();
+        let hashed_embeddings =
+            embed_texts_cached(&self.pool, &self.embedder, &self.embedder_settings, &texts).await?;
+
+        if hashed_embeddings.len() != processed_chunks.len() {
+            anyhow::bail!(
+                "Embedding count mismatch for {}: got {}, expected {}",
+                file_name,
+                hashed_embeddings.len(),
+                processed_chunks.len()
+            );
+        }
+
+        // 6. Transactionally upsert document metadata and replace chunks.
+        let mut tx = self.pool.begin().await?;
+        let existing_tx = document_repository::get_document_by_path_tx(&mut tx, &file_path).await?;
+        let was_update = existing_tx.is_some();
+
+        let document_id = match existing_tx {
+            Some(document) => {
+                chunk_repository::delete_chunks_by_document_id_tx(&mut tx, &document.id).await?;
+
+                let updated = Document {
+                    id: document.id,
+                    file_name: file_name.clone(),
+                    file_path: file_path.clone(),
+                    file_hash: Some(file_hash),
+                    file_type: Some(file_type.clone()),
+                    parser_version: Some(self.parser_version),
+                    created_at: document.created_at,
+                    updated_at: chrono::Utc::now(),
+                };
+                document_repository::update_document_tx(&mut tx, &updated).await?;
+                document.id
+            }
+            None => {
+                let created = Document {
+                    id: Uuid::new_v4(),
+                    file_name: file_name.clone(),
+                    file_path: file_path.clone(),
+                    file_hash: Some(file_hash),
+                    file_type: Some(file_type.clone()),
+                    parser_version: Some(self.parser_version),
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                };
+                document_repository::insert_document_tx(&mut tx, &created).await?;
+                created.id
+            }
+        };
+
+        let chunk_count = processed_chunks.len();
+        for (index, (processed, (content_hash, vector))) in processed_chunks
+            .into_iter()
+            .zip(hashed_embeddings.into_iter())
+            .enumerate()
+        {
+            let chunk = Chunk {
+                id: Uuid::new_v4(),
+                document_id,
+                chunk_index: index as i32,
+                content: processed.content,
+                content_hash: Some(content_hash),
+                section_label: processed.section_label,
+                heading: processed.heading,
+                embedding: pgvector::Vector::from(vector),
+            };
+            chunk_repository::insert_chunk_tx(&mut tx, &chunk).await?;
+        }
+
+        tx.commit().await?;
+        self.cache.invalidate_retrieval();
+
+        info!(
+            file = %file_name,
+            file_type = %file_type,
+            chunks = chunk_count,
+            "Ingestion completed"
+        );
+
+        Ok(if was_update {
+            IngestOutcome::Updated
+        } else {
+            IngestOutcome::Ingested
+        })
+    }
+
+    pub async fn delete_document_by_path(&self, path: &Path) -> Result<u64> {
+        let normalized = normalize_path_str(path);
+        let _guard = self.path_locks.lock_path(&normalized).await;
+        let deleted = document_repository::delete_document_by_path(&normalized, &self.pool).await?;
+        if deleted > 0 {
+            self.cache.invalidate_retrieval();
+            info!(path = %normalized, "Removed document from database");
+        }
+        Ok(deleted)
+    }
+
+    /// Remove all indexed documents inside a deleted or renamed directory.
+    pub async fn delete_documents_under_dir(&self, dir_path: &Path) -> Result<u64> {
+        let normalized = normalize_path_str(dir_path);
+        let deleted =
+            document_repository::delete_documents_by_path_prefix(&normalized, &self.pool).await?;
+        if deleted > 0 {
+            self.cache.invalidate_retrieval();
+            info!(dir = %normalized, deleted, "Removed documents under deleted/moved folder");
+        }
+        Ok(deleted)
+    }
+
+    /// Reconcile database rows under `root_dir` against the files currently on disk.
+    /// Removes ghost entries for files deleted or moved while the application was stopped.
+    pub async fn reconcile_missing_files(
+        &self,
+        root_dir: &Path,
+        discovered_files: &[PathBuf],
+    ) -> Result<usize> {
+        let root_prefix = format!("{}/", normalize_path_str(root_dir).trim_end_matches('/'));
+        let disk_set: HashSet<String> = discovered_files
+            .iter()
+            .map(|p| normalize_path_str(p))
+            .collect();
+
+        let all_docs = document_repository::get_all_documents(&self.pool).await?;
+        let mut removed = 0usize;
+
+        for doc in all_docs {
+            if !doc.file_path.starts_with(&root_prefix) {
+                continue;
+            }
+            if !disk_set.contains(&doc.file_path) {
+                let _guard = self.path_locks.lock_path(&doc.file_path).await;
+                // Double-check filesystem under lock before deleting.
+                if !Path::new(&doc.file_path).exists() {
+                    let count =
+                        document_repository::delete_document_by_id(&doc.id, &self.pool).await?;
+                    if count > 0 {
+                        removed += 1;
+                        warn!(file = %doc.file_name, path = %doc.file_path, "Removed stale document deleted while offline");
+                    }
+                }
+            }
+        }
+
+        if removed > 0 {
+            self.cache.invalidate_retrieval();
+        }
+
+        Ok(removed)
+    }
+
+    #[allow(dead_code)]
+    pub async fn get_all_documents(&self) -> Result<Vec<Document>> {
+        Ok(document_repository::get_all_documents(&self.pool).await?)
+    }
+
+    #[allow(dead_code)]
+    pub async fn get_document_by_id(&self, id: &Uuid) -> Result<Option<Document>> {
+        Ok(document_repository::get_document_by_id(id, &self.pool).await?)
+    }
+}
+
+/// Normalize a path into lowercase forward-slash form, stripping Windows `\\?\` prefixes.
+pub fn normalize_path_str(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    stripped.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_windows_extended_paths_consistently() {
+        assert_eq!(
+            normalize_path_str(Path::new(r"\\?\C:\Assistant\Docs\Notes.PDF")),
+            "c:/assistant/docs/notes.pdf"
+        );
+        assert_eq!(
+            normalize_path_str(Path::new(r"C:\Assistant\Docs\Notes.PDF")),
+            "c:/assistant/docs/notes.pdf"
+        );
+    }
 }

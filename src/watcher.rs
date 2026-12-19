@@ -4,29 +4,27 @@ use std::time::Duration;
 use notify_debouncer_full::{
     new_debouncer,
     notify::{
-        event::{ModifyKind, RenameMode},
+        event::{ModifyKind, RemoveKind, RenameMode},
         EventKind, RecursiveMode,
     },
     DebounceEventResult,
 };
-use sqlx::PgPool;
 use tokio::sync::mpsc;
+use tracing::{debug, error, info, warn};
 
 use crate::extractors::SupportedFormat;
-use crate::processing::embedder::Embedder;
-use crate::services::document_service::{self, normalize_path};
+use crate::services::document_service::{DocumentService, IngestOutcome};
 
 pub fn start_watcher(
-    directory: &str,
-    pool: PgPool,
-    embedding_model: Embedder,
+    directory: &Path,
+    document_service: DocumentService,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<DebounceEventResult>();
 
     // Wait for one second of inactivity before delivering events.
     let mut debouncer = new_debouncer(Duration::from_secs(1), None, tx)?;
 
-    debouncer.watch(Path::new(directory), RecursiveMode::Recursive)?;
+    debouncer.watch(directory, RecursiveMode::Recursive)?;
 
     tokio::spawn(async move {
         // Keep the debouncer alive for the lifetime of this task.
@@ -36,8 +34,8 @@ pub fn start_watcher(
             let events = match result {
                 Ok(events) => events,
                 Err(errors) => {
-                    for error in errors {
-                        eprintln!("[Watcher error: {}]", error);
+                    for err in errors {
+                        error!(error = %err, "Filesystem watcher error");
                     }
                     continue;
                 }
@@ -47,33 +45,55 @@ pub fn start_watcher(
                 let event = debounced_event.event;
 
                 match event.kind {
-                    // New or modified document
+                    // New or modified file/folder
                     EventKind::Create(_)
                     | EventKind::Modify(ModifyKind::Data(_))
                     | EventKind::Modify(ModifyKind::Any)
                     | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
                         for path in event.paths {
-                            handle_document_change(&path, &pool, &embedding_model).await;
+                            if path.is_dir() {
+                                ingest_directory_tree(&path, &document_service).await;
+                            } else {
+                                handle_document_change(&path, &document_service).await;
+                            }
                         }
                     }
 
-                    // Deleted or renamed-away document
-                    EventKind::Remove(_)
-                    | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                    // Deleted or renamed-away file or folder
+                    EventKind::Remove(remove_kind) => {
                         for path in event.paths {
-                            handle_document_removal(&path, &pool).await;
+                            if matches!(remove_kind, RemoveKind::Folder) {
+                                handle_folder_removal(&path, &document_service).await;
+                            } else {
+                                handle_path_removal(&path, &document_service).await;
+                            }
                         }
                     }
 
-                    // A rename event containing both old and new paths
-                    // (handles atomic saves like notes.tmp -> notes.docx)
+                    EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                        for path in event.paths {
+                            handle_path_removal(&path, &document_service).await;
+                        }
+                    }
+
+                    // Atomic save or rename containing both old and new paths
+                    // (e.g. notes.tmp -> notes.docx, or renaming a subfolder)
                     EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
                         if event.paths.len() >= 2 {
                             let old_path = &event.paths[0];
                             let new_path = &event.paths[1];
 
-                            handle_document_removal(old_path, &pool).await;
-                            handle_document_change(new_path, &pool, &embedding_model).await;
+                            if new_path.is_dir() {
+                                // Ingest new paths first so hash-based move detection reuses embeddings!
+                                ingest_directory_tree(new_path, &document_service).await;
+                                handle_folder_removal(old_path, &document_service).await;
+                            } else {
+                                // Ingest new path BEFORE deleting old path so move reuse works without re-embedding!
+                                if SupportedFormat::is_supported_path(new_path) {
+                                    handle_document_change(new_path, &document_service).await;
+                                }
+                                handle_path_removal(old_path, &document_service).await;
+                            }
                         }
                     }
 
@@ -84,6 +104,29 @@ pub fn start_watcher(
     });
 
     Ok(())
+}
+
+/// Recursively ingest supported files inside a newly added/renamed directory.
+async fn ingest_directory_tree(dir: &Path, document_service: &DocumentService) {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let mut entries = match tokio::fs::read_dir(&current).await {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if SupportedFormat::is_supported_path(&path) {
+                handle_document_change(&path, document_service).await;
+            }
+        }
+    }
 }
 
 /// Wait until the file's size and modification time stop changing.
@@ -105,8 +148,6 @@ async fn wait_until_file_is_stable(path: &Path) -> bool {
 
         if previous_state == Some(current_state) {
             stable_samples += 1;
-
-            // Three consecutive identical observations.
             if stable_samples >= 2 {
                 return true;
             }
@@ -115,51 +156,44 @@ async fn wait_until_file_is_stable(path: &Path) -> bool {
         }
 
         previous_state = Some(current_state);
-
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     false
 }
 
-/// Handle a newly created or modified supported document.
-async fn handle_document_change(path: &Path, pool: &PgPool, embedding_model: &Embedder) {
+async fn handle_document_change(path: &Path, document_service: &DocumentService) {
     if !SupportedFormat::is_supported_path(path) {
         return;
     }
 
     if !wait_until_file_is_stable(path).await {
-        eprintln!("[Document not ready or unavailable: {:?}]", path);
+        debug!(path = ?path, "File not ready or empty; skipping watcher event");
         return;
     }
 
-    match document_service::ingest_document(pool, path, embedding_model).await {
-        Ok(true) => {
-            println!("[Processed document: {:?}]", path);
-        }
-        Ok(false) => {
-            // File content unchanged; skipped cleanly.
-        }
-        Err(e) => {
-            eprintln!("[Failed to process document {:?}: {}]", path, e);
-        }
+    match document_service.ingest_document(path).await {
+        Ok(IngestOutcome::Ingested) => info!(path = ?path, "Watcher ingested new document"),
+        Ok(IngestOutcome::Updated) => info!(path = ?path, "Watcher updated modified document"),
+        Ok(IngestOutcome::Moved) => info!(path = ?path, "Watcher updated moved document location"),
+        Ok(IngestOutcome::Skipped) => {}
+        Err(e) => warn!(path = ?path, error = %e, "Watcher failed to process document"),
     }
 }
 
-/// Remove a deleted or renamed supported document from the database.
-async fn handle_document_removal(path: &Path, pool: &PgPool) {
-    if !SupportedFormat::is_supported_path(path) {
-        return;
+async fn handle_path_removal(path: &Path, document_service: &DocumentService) {
+    if SupportedFormat::is_supported_path(path) {
+        if let Err(e) = document_service.delete_document_by_path(path).await {
+            warn!(path = ?path, error = %e, "Watcher failed to remove document");
+        }
+    } else if path.extension().is_none() || !path.exists() {
+        // Handle deleted/renamed folders whose events lack a file extension.
+        handle_folder_removal(path, document_service).await;
     }
+}
 
-    let normalized_path = normalize_path(path).to_string_lossy().into_owned();
-
-    match document_service::delete_document_by_path(pool, &normalized_path).await {
-        Ok(()) => {
-            println!("[Removed document from database: {:?}]", path);
-        }
-        Err(e) => {
-            eprintln!("[Failed to remove document {:?}: {}]", path, e);
-        }
+async fn handle_folder_removal(dir_path: &Path, document_service: &DocumentService) {
+    if let Err(e) = document_service.delete_documents_under_dir(dir_path).await {
+        warn!(dir = ?dir_path, error = %e, "Watcher failed to remove documents under folder");
     }
 }

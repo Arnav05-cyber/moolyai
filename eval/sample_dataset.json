@@ -1,0 +1,11 @@
+[
+  {
+    "query": "What is Economic Value Added (EVA)?",
+    "expected_files": ["your_finance_notes.pdf"]
+  },
+  {
+    "query": "Explain Market Value Added (MVA) and Total Shareholders' Return (TSR)",
+    "expected_files": ["your_finance_notes.pdf"],
+    "file_type": "pdf"
+  }
+]

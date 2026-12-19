@@ -61,8 +61,19 @@ impl SupportedFormat {
     }
 }
 
-/// Returns true for temporary, lock, or hidden files that should never be ingested.
+/// Returns true for temporary, lock, backup, or hidden files/paths that should never be ingested.
 pub fn is_ignored_file(path: &Path) -> bool {
+    // Reject anything inside hidden or backup directories (e.g., `.assistant_backups/`).
+    if path.components().any(|comp| {
+        if let std::path::Component::Normal(os) = comp {
+            os.to_str().is_some_and(|s| s.starts_with('.') || s.eq_ignore_ascii_case(".assistant_backups"))
+        } else {
+            false
+        }
+    }) {
+        return true;
+    }
+
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return true;
     };
