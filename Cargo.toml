@@ -44,3 +44,5 @@ schemars = "1"
 similar = "3"
 rust_xlsxwriter = "0.106"
 docx-rs = "0.4"
+axum = { version = "0.8", features = ["multipart"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }

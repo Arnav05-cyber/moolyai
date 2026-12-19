@@ -105,11 +105,12 @@ impl DocumentService {
             .to_string();
         let file_type = format.as_str().to_string();
 
-        // 2. Skip unchanged documents ONLY when both content hash and parser_version match.
+        // 2. Skip unchanged documents ONLY when both content hash, parser_version, and indexed status match.
         let existing_at_path =
             document_repository::get_document_by_path(&file_path, &self.pool).await?;
         if let Some(document) = &existing_at_path {
-            if document.file_hash.as_deref() == Some(&file_hash)
+            if document.status == "indexed"
+                && document.file_hash.as_deref() == Some(&file_hash)
                 && document.parser_version == Some(self.parser_version)
             {
                 debug!(file = %file_name, file_type = %file_type, "Document unchanged; skipping");
@@ -122,7 +123,8 @@ impl DocumentService {
             let hash_matches =
                 document_repository::find_documents_by_hash(&file_hash, &self.pool).await?;
             for candidate in hash_matches {
-                if candidate.parser_version == Some(self.parser_version)
+                if candidate.status == "indexed"
+                    && candidate.parser_version == Some(self.parser_version)
                     && !Path::new(&candidate.file_path).exists()
                 {
                     document_repository::update_document_location(
@@ -151,35 +153,119 @@ impl DocumentService {
             "Processing document"
         );
 
+        // Record `processing` status immediately so the Library UI shows live progress.
+        let _ = document_repository::mark_document_processing(
+            &self.pool,
+            &file_name,
+            &file_path,
+            Some(&file_type),
+        )
+        .await;
+
         // 4. Extract, normalize, and chunk off the async runtime thread pool.
         let chunk_size = self.chunk_size;
         let chunk_overlap = self.chunk_overlap;
-        let processed_chunks = tokio::task::spawn_blocking(move || -> Result<_> {
+        let extraction_result = tokio::task::spawn_blocking(move || -> Result<_> {
             let extracted = extract_from_bytes(format, &file_bytes)?;
+            let page_count = if matches!(
+                format,
+                SupportedFormat::Pdf | SupportedFormat::Pptx | SupportedFormat::Xlsx
+            ) {
+                Some(extracted.sections.len() as i32)
+            } else {
+                None
+            };
             let normalized = normalize_document(extracted);
             if normalized.is_empty() {
                 anyhow::bail!("No extractable text remained after normalization");
             }
-            Ok(chunk_document(&normalized, chunk_size, chunk_overlap))
+            let chunks = chunk_document(&normalized, chunk_size, chunk_overlap);
+            Ok((chunks, page_count))
         })
-        .await??;
+        .await;
+
+        let (processed_chunks, page_count) = match extraction_result {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                let _ = document_repository::mark_document_failed(
+                    &self.pool,
+                    &file_name,
+                    &file_path,
+                    Some(&file_type),
+                    &msg,
+                )
+                .await;
+                return Err(e);
+            }
+            Err(join_err) => {
+                let msg = format!("Extraction task panicked: {}", join_err);
+                let _ = document_repository::mark_document_failed(
+                    &self.pool,
+                    &file_name,
+                    &file_path,
+                    Some(&file_type),
+                    &msg,
+                )
+                .await;
+                anyhow::bail!("{}", msg);
+            }
+        };
 
         if processed_chunks.is_empty() {
-            anyhow::bail!("Document produced zero chunks: {}", file_name);
+            let msg = format!("Document produced zero chunks: {}", file_name);
+            let _ = document_repository::mark_document_failed(
+                &self.pool,
+                &file_name,
+                &file_path,
+                Some(&file_type),
+                &msg,
+            )
+            .await;
+            anyhow::bail!("{}", msg);
         }
 
         // 5. Generate embeddings with persistent PostgreSQL cache reuse + retry/backoff.
         let texts: Vec<String> = processed_chunks.iter().map(|c| c.content.clone()).collect();
-        let hashed_embeddings =
-            embed_texts_cached(&self.pool, &self.embedder, &self.embedder_settings, &texts).await?;
+        let hashed_embeddings = match embed_texts_cached(
+            &self.pool,
+            &self.embedder,
+            &self.embedder_settings,
+            &texts,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = document_repository::mark_document_failed(
+                    &self.pool,
+                    &file_name,
+                    &file_path,
+                    Some(&file_type),
+                    &msg,
+                )
+                .await;
+                return Err(e);
+            }
+        };
 
         if hashed_embeddings.len() != processed_chunks.len() {
-            anyhow::bail!(
+            let msg = format!(
                 "Embedding count mismatch for {}: got {}, expected {}",
                 file_name,
                 hashed_embeddings.len(),
                 processed_chunks.len()
             );
+            let _ = document_repository::mark_document_failed(
+                &self.pool,
+                &file_name,
+                &file_path,
+                Some(&file_type),
+                &msg,
+            )
+            .await;
+            anyhow::bail!("{}", msg);
         }
 
         // 6. Transactionally upsert document metadata and replace chunks.
@@ -198,6 +284,9 @@ impl DocumentService {
                     file_hash: Some(file_hash),
                     file_type: Some(file_type.clone()),
                     parser_version: Some(self.parser_version),
+                    status: "indexed".to_string(),
+                    last_error: None,
+                    page_count,
                     created_at: document.created_at,
                     updated_at: chrono::Utc::now(),
                 };
@@ -212,6 +301,9 @@ impl DocumentService {
                     file_hash: Some(file_hash),
                     file_type: Some(file_type.clone()),
                     parser_version: Some(self.parser_version),
+                    status: "indexed".to_string(),
+                    last_error: None,
+                    page_count,
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                 };
@@ -320,14 +412,49 @@ impl DocumentService {
         Ok(removed)
     }
 
+    pub async fn clear_index(&self) -> Result<u64> {
+        let deleted = document_repository::clear_index(&self.pool).await?;
+        self.cache.invalidate_retrieval();
+        info!(deleted_documents = deleted, "Cleared local search index");
+        Ok(deleted)
+    }
+
+    pub async fn list_summaries(
+        &self,
+        query: Option<&str>,
+        status: Option<&str>,
+        file_type: Option<&str>,
+    ) -> Result<Vec<crate::models::document::DocumentSummary>> {
+        Ok(document_repository::list_document_summaries(&self.pool, query, status, file_type).await?)
+    }
+
+    pub async fn count_by_status(&self) -> Result<(i64, i64, i64)> {
+        Ok(document_repository::count_by_status(&self.pool).await?)
+    }
+
+    pub async fn delete_document_by_id(&self, id: &Uuid) -> Result<Option<Document>> {
+        let doc = document_repository::get_document_by_id(id, &self.pool).await?;
+        if let Some(ref d) = doc {
+            document_repository::delete_document_by_id(&d.id, &self.pool).await?;
+            self.cache.invalidate_retrieval();
+        }
+        Ok(doc)
+    }
+
     #[allow(dead_code)]
     pub async fn get_all_documents(&self) -> Result<Vec<Document>> {
         Ok(document_repository::get_all_documents(&self.pool).await?)
     }
 
-    #[allow(dead_code)]
     pub async fn get_document_by_id(&self, id: &Uuid) -> Result<Option<Document>> {
         Ok(document_repository::get_document_by_id(id, &self.pool).await?)
+    }
+
+    pub async fn get_document_chunks(
+        &self,
+        id: &Uuid,
+    ) -> Result<Vec<crate::models::chunk::Chunk>> {
+        Ok(chunk_repository::get_chunks_by_document_id(id, &self.pool).await?)
     }
 }
 

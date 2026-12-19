@@ -15,10 +15,21 @@ use tracing::{debug, error, info, warn};
 use crate::extractors::SupportedFormat;
 use crate::services::document_service::{DocumentService, IngestOutcome};
 
+/// Handle keeping a filesystem watcher alive. Dropping it stops the background task cleanly.
+pub struct WatcherHandle {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WatcherHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub fn start_watcher(
     directory: &Path,
     document_service: DocumentService,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<WatcherHandle, Box<dyn std::error::Error + Send + Sync>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<DebounceEventResult>();
 
     // Wait for one second of inactivity before delivering events.
@@ -26,7 +37,7 @@ pub fn start_watcher(
 
     debouncer.watch(directory, RecursiveMode::Recursive)?;
 
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         // Keep the debouncer alive for the lifetime of this task.
         let _debouncer = debouncer;
 
@@ -103,7 +114,7 @@ pub fn start_watcher(
         }
     });
 
-    Ok(())
+    Ok(WatcherHandle { task })
 }
 
 /// Recursively ingest supported files inside a newly added/renamed directory.

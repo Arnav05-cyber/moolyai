@@ -1,4 +1,5 @@
 mod actions;
+mod api;
 mod cache;
 mod config;
 mod db;
@@ -7,6 +8,7 @@ mod extractors;
 mod models;
 mod processing;
 mod repository;
+mod runtime;
 mod services;
 mod tools;
 mod watcher;
@@ -14,7 +16,8 @@ mod watcher;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rig_core::providers::gemini::Gemini;
@@ -25,33 +28,14 @@ use actions::backup::BackupManager;
 use actions::confirm::CliConfirmationHandler;
 use actions::guard::WorkspaceGuard;
 use actions::ActionService;
+use api::AppState;
 use cache::RagCache;
 use config::AppConfig;
-use extractors::SupportedFormat;
 use processing::embedder::Embedder;
+use runtime::{scan_and_reconcile, RuntimeSettings, RuntimeState};
 use services::chat_service::{ChatService, ConversationHistory};
-use services::document_service::{DocumentService, IngestOutcome, PathLocks};
+use services::document_service::{DocumentService, PathLocks};
 use services::rag_service::RagService;
-
-fn collect_supported_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-        // Never descend into hidden folders or `.assistant_backups/`.
-        if name.starts_with('.') {
-            continue;
-        }
-
-        if path.is_dir() {
-            collect_supported_files(&path, out)?;
-        } else if path.is_file() && SupportedFormat::is_supported_path(&path) {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
 
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -69,6 +53,10 @@ fn parse_eval_arg() -> Option<PathBuf> {
     args.windows(2)
         .find(|w| w[0] == "--eval")
         .map(|w| PathBuf::from(&w[1]))
+}
+
+fn has_flag(flag: &str) -> bool {
+    env::args().any(|a| a == flag)
 }
 
 #[tokio::main]
@@ -96,9 +84,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let embedding_model: Embedder = provider
         .embedding(&config.embedding_model, Some(config.embedding_dim as usize))
         .erase();
-    let completion_model = provider.completion(&config.completion_model).erase();
 
-    // 5. Build shared application services (ready for future Axum AppState reuse)
+    let runtime_settings = RuntimeSettings::load_or_default(
+        config.assistant_dir.clone(),
+        config.completion_model.clone(),
+        config.retrieval_top_k,
+    );
+    let completion_model = provider
+        .completion(&runtime_settings.completion_model)
+        .erase();
+
+    // 5. Build shared application services
     let cache = Arc::new(RagCache::new(
         config.query_cache_capacity,
         config.query_cache_ttl,
@@ -115,25 +111,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         path_locks,
     );
     let rag_service = RagService::new(pool.clone(), embedding_model, &config, cache);
-
-    // 5b. Set up sandboxed workspace action service (preview -> confirm -> backup -> re-index)
-    let guard = Arc::new(WorkspaceGuard::new(&config.assistant_dir)?);
-    let backups = Arc::new(BackupManager::new(&guard, config.backup_max_operations)?);
-    let confirmer = Arc::new(CliConfirmationHandler);
-    let action_service = ActionService::new(
-        guard,
-        backups.clone(),
-        confirmer,
-        document_service.clone(),
-        config.shell_timeout,
-    );
-
-    let chat_service = ChatService::new(
-        completion_model,
-        rag_service.clone(),
-        action_service.clone(),
-        config.retrieval_top_k,
-    );
 
     // Optional offline/online RAG benchmark mode: `cargo run -- --eval eval/sample_dataset.json`
     if let Some(eval_path) = parse_eval_arg() {
@@ -160,52 +137,88 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    // 6. Set up workspace directory
-    fs::create_dir_all(&config.assistant_dir)?;
+    // 6. Set up workspace directory & runtime watcher manager
+    let active_dir = runtime_settings.watched_folder.clone();
+    fs::create_dir_all(&active_dir)?;
+    let runtime_state = RuntimeState::new(runtime_settings.clone());
 
-    // 7. Start recursive filesystem watcher (serialized via shared PathLocks)
-    watcher::start_watcher(&config.assistant_dir, document_service.clone())?;
-    info!(dir = ?config.assistant_dir, "Recursive filesystem watcher started");
+    let guard = Arc::new(WorkspaceGuard::new(&active_dir)?);
+    let backups = Arc::new(BackupManager::new(&guard, config.backup_max_operations)?);
+    let confirmer = Arc::new(CliConfirmationHandler);
+    let action_service = ActionService::new(
+        guard,
+        backups.clone(),
+        confirmer,
+        document_service.clone(),
+        config.shell_timeout,
+    );
 
-    // 8. Recursively scan, ingest/update, and reconcile files deleted while offline
-    println!("\nScanning {:?} for supported documents (PDF, DOCX, TXT, MD, PPTX, HTML, XLSX, CSV)...", config.assistant_dir);
+    let chat_service = ChatService::new(
+        completion_model,
+        rag_service.clone(),
+        action_service.clone(),
+        runtime_settings.retrieval_top_k,
+    );
 
-    let mut files = Vec::new();
-    collect_supported_files(&config.assistant_dir, &mut files)?;
-    files.sort();
-
-    let mut ingested = 0usize;
-    let mut updated = 0usize;
-    let mut moved = 0usize;
-    let mut skipped = 0usize;
-    let mut failed = 0usize;
-
-    for path in &files {
-        match document_service.ingest_document(path).await {
-            Ok(IngestOutcome::Ingested) => ingested += 1,
-            Ok(IngestOutcome::Updated) => updated += 1,
-            Ok(IngestOutcome::Moved) => moved += 1,
-            Ok(IngestOutcome::Skipped) => skipped += 1,
-            Err(e) => {
-                failed += 1;
-                warn!(path = ?path, error = %e, "Failed to ingest document during startup scan");
-            }
-        }
-    }
-
-    let removed_stale = document_service
-        .reconcile_missing_files(&config.assistant_dir, &files)
+    // 7. Start recursive filesystem watcher
+    runtime_state
+        .start_or_switch_watcher(&active_dir, document_service.clone())
         .await?;
 
+    // HTTP API server mode for Folio Desktop App & future NestJS gateway: `cargo run -- --serve`
+    if has_flag("--serve") {
+        let scan_dir = active_dir.clone();
+        let scan_service = document_service.clone();
+        tokio::spawn(async move {
+            info!(dir = ?scan_dir, "Running initial background document scan");
+            let (ing, upd, mov, skip, rem, fail) = scan_and_reconcile(&scan_dir, &scan_service).await;
+            info!(
+                ingested = ing,
+                updated = upd,
+                moved = mov,
+                skipped = skip,
+                removed = rem,
+                failed = fail,
+                "Initial background scan complete"
+            );
+        });
+
+        let app_state = AppState {
+            pool,
+            gemini_provider: provider,
+            document_service,
+            chat_service,
+            runtime: runtime_state,
+            embedding_model_name: config.embedding_model,
+            parser_version: config.parser_version,
+        };
+
+        let router = api::build_router(app_state);
+        let addr: SocketAddr = format!("{}:{}", config.api_host, config.api_port).parse()?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        info!(%addr, "Folio RAG API server listening");
+
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+                info!("Shutting down Folio RAG API server gracefully");
+            })
+            .await?;
+
+        return Ok(());
+    }
+
+    // 8. CLI mode: synchronously scan, ingest/update, and reconcile files deleted while offline
     println!(
-        "Scan complete: {} new, {} updated, {} moved, {} unchanged, {} removed (stale), {} failed ({} total).",
-        ingested,
-        updated,
-        moved,
-        skipped,
-        removed_stale,
-        failed,
-        files.len()
+        "\nScanning {:?} for supported documents (PDF, DOCX, TXT, MD, PPTX, HTML, XLSX, CSV)...",
+        active_dir
+    );
+    let (ingested, updated, moved, skipped, removed_stale, failed) =
+        scan_and_reconcile(&active_dir, &document_service).await;
+
+    println!(
+        "Scan complete: {} new, {} updated, {} moved, {} unchanged, {} removed (stale), {} failed.",
+        ingested, updated, moved, skipped, removed_stale, failed
     );
 
     println!("\nPersonal AI Knowledge Assistant is ready!");

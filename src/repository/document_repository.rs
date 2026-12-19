@@ -1,12 +1,15 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::models::document::Document;
+use crate::models::document::{Document, DocumentSummary};
+
+const DOC_COLUMNS: &str = "id, file_name, file_path, file_hash, file_type, parser_version, status, last_error, page_count, created_at, updated_at";
 
 pub async fn insert_document(pool: &PgPool, document: &Document) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO documents (id, file_name, file_path, file_hash, file_type, parser_version)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO documents
+         (id, file_name, file_path, file_hash, file_type, parser_version, status, last_error, page_count)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(document.id)
     .bind(&document.file_name)
@@ -14,6 +17,9 @@ pub async fn insert_document(pool: &PgPool, document: &Document) -> Result<(), s
     .bind(&document.file_hash)
     .bind(&document.file_type)
     .bind(document.parser_version)
+    .bind(&document.status)
+    .bind(&document.last_error)
+    .bind(document.page_count)
     .execute(pool)
     .await?;
 
@@ -21,13 +27,11 @@ pub async fn insert_document(pool: &PgPool, document: &Document) -> Result<(), s
 }
 
 pub async fn get_document_by_id(id: &Uuid, pool: &PgPool) -> Result<Option<Document>, sqlx::Error> {
-    let document = sqlx::query_as::<_, Document>(
-        "SELECT id, file_name, file_path, file_hash, file_type, parser_version, created_at, updated_at
-         FROM documents WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+    let sql = format!("SELECT {} FROM documents WHERE id = $1", DOC_COLUMNS);
+    let document = sqlx::query_as::<_, Document>(&sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
 
     Ok(document)
 }
@@ -36,13 +40,11 @@ pub async fn get_document_by_path(
     path: &str,
     pool: &PgPool,
 ) -> Result<Option<Document>, sqlx::Error> {
-    let document = sqlx::query_as::<_, Document>(
-        "SELECT id, file_name, file_path, file_hash, file_type, parser_version, created_at, updated_at
-         FROM documents WHERE file_path = $1",
-    )
-    .bind(path)
-    .fetch_optional(pool)
-    .await?;
+    let sql = format!("SELECT {} FROM documents WHERE file_path = $1", DOC_COLUMNS);
+    let document = sqlx::query_as::<_, Document>(&sql)
+        .bind(path)
+        .fetch_optional(pool)
+        .await?;
 
     Ok(document)
 }
@@ -51,15 +53,72 @@ pub async fn find_documents_by_hash(
     hash: &str,
     pool: &PgPool,
 ) -> Result<Vec<Document>, sqlx::Error> {
-    let documents = sqlx::query_as::<_, Document>(
-        "SELECT id, file_name, file_path, file_hash, file_type, parser_version, created_at, updated_at
-         FROM documents WHERE file_hash = $1",
-    )
-    .bind(hash)
-    .fetch_all(pool)
-    .await?;
+    let sql = format!("SELECT {} FROM documents WHERE file_hash = $1", DOC_COLUMNS);
+    let documents = sqlx::query_as::<_, Document>(&sql)
+        .bind(hash)
+        .fetch_all(pool)
+        .await?;
 
     Ok(documents)
+}
+
+/// Upsert a document into `processing` state before extraction/embedding starts.
+pub async fn mark_document_processing(
+    pool: &PgPool,
+    file_name: &str,
+    file_path: &str,
+    file_type: Option<&str>,
+) -> Result<Uuid, sqlx::Error> {
+    let new_id = Uuid::new_v4();
+    let row: (Uuid,) = sqlx::query_as(
+        "INSERT INTO documents (id, file_name, file_path, file_type, status, last_error, updated_at)
+         VALUES ($1, $2, $3, $4, 'processing', NULL, NOW())
+         ON CONFLICT (file_path) DO UPDATE
+         SET file_name = EXCLUDED.file_name,
+             file_type = EXCLUDED.file_type,
+             status = 'processing',
+             last_error = NULL,
+             updated_at = NOW()
+         RETURNING id",
+    )
+    .bind(new_id)
+    .bind(file_name)
+    .bind(file_path)
+    .bind(file_type)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row.0)
+}
+
+/// Record a failed ingestion attempt so the Library table displays the error and offers Retry.
+pub async fn mark_document_failed(
+    pool: &PgPool,
+    file_name: &str,
+    file_path: &str,
+    file_type: Option<&str>,
+    error_message: &str,
+) -> Result<(), sqlx::Error> {
+    let new_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO documents (id, file_name, file_path, file_type, status, last_error, updated_at)
+         VALUES ($1, $2, $3, $4, 'failed', $5, NOW())
+         ON CONFLICT (file_path) DO UPDATE
+         SET file_name = EXCLUDED.file_name,
+             file_type = EXCLUDED.file_type,
+             status = 'failed',
+             last_error = EXCLUDED.last_error,
+             updated_at = NOW()",
+    )
+    .bind(new_id)
+    .bind(file_name)
+    .bind(file_path)
+    .bind(file_type)
+    .bind(error_message)
+    .execute(pool)
+    .await?;
+
+    Ok(())
 }
 
 pub async fn update_document_location(
@@ -74,6 +133,8 @@ pub async fn update_document_location(
          SET file_name = $1,
              file_path = $2,
              file_type = $3,
+             status = 'indexed',
+             last_error = NULL,
              updated_at = NOW()
          WHERE id = $4",
     )
@@ -120,28 +181,89 @@ pub async fn delete_documents_by_path_prefix(
     Ok(result.rows_affected())
 }
 
+/// Clear all indexed documents, chunks, and cached embeddings (files on disk remain untouched).
+pub async fn clear_index(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let deleted = sqlx::query("DELETE FROM documents")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    sqlx::query("DELETE FROM embedding_cache")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
 pub async fn get_all_documents(pool: &PgPool) -> Result<Vec<Document>, sqlx::Error> {
-    let documents: Vec<Document> = sqlx::query_as::<_, Document>(
-        "SELECT id, file_name, file_path, file_hash, file_type, parser_version, created_at, updated_at
-         FROM documents",
-    )
-    .fetch_all(pool)
-    .await?;
+    let sql = format!("SELECT {} FROM documents ORDER BY updated_at DESC", DOC_COLUMNS);
+    let documents: Vec<Document> = sqlx::query_as::<_, Document>(&sql)
+        .fetch_all(pool)
+        .await?;
 
     Ok(documents)
+}
+
+pub async fn list_document_summaries(
+    pool: &PgPool,
+    query: Option<&str>,
+    status: Option<&str>,
+    file_type: Option<&str>,
+) -> Result<Vec<DocumentSummary>, sqlx::Error> {
+    let search_pattern = query
+        .map(|q| q.trim())
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("%{}%", escape_like(&q.to_lowercase())));
+
+    sqlx::query_as::<_, DocumentSummary>(
+        "SELECT
+            d.id,
+            d.file_name,
+            d.file_path,
+            d.file_type,
+            d.status,
+            d.last_error,
+            d.page_count,
+            COUNT(c.id) AS chunk_count,
+            d.created_at,
+            d.updated_at
+         FROM documents d
+         LEFT JOIN chunks c ON c.document_id = d.id
+         WHERE ($1::text IS NULL OR LOWER(d.file_name) LIKE $1 ESCAPE '\\')
+           AND ($2::text IS NULL OR d.status = $2)
+           AND ($3::text IS NULL OR d.file_type = $3)
+         GROUP BY d.id
+         ORDER BY d.updated_at DESC, d.file_name ASC",
+    )
+    .bind(search_pattern)
+    .bind(status.filter(|s| !s.trim().is_empty()))
+    .bind(file_type.filter(|t| !t.trim().is_empty()))
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn count_by_status(pool: &PgPool) -> Result<(i64, i64, i64), sqlx::Error> {
+    let row: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            COUNT(*) FILTER (WHERE status = 'indexed'),
+            COUNT(*) FILTER (WHERE status = 'processing'),
+            COUNT(*) FILTER (WHERE status = 'failed')
+         FROM documents",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
 }
 
 pub async fn get_document_by_path_tx(
     tx: &mut Transaction<'_, Postgres>,
     path: &str,
 ) -> Result<Option<Document>, sqlx::Error> {
-    let document = sqlx::query_as::<_, Document>(
-        "SELECT id, file_name, file_path, file_hash, file_type, parser_version, created_at, updated_at
-         FROM documents WHERE file_path = $1",
-    )
-    .bind(path)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let sql = format!("SELECT {} FROM documents WHERE file_path = $1", DOC_COLUMNS);
+    let document = sqlx::query_as::<_, Document>(&sql)
+        .bind(path)
+        .fetch_optional(&mut **tx)
+        .await?;
 
     Ok(document)
 }
@@ -151,8 +273,9 @@ pub async fn insert_document_tx(
     document: &Document,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO documents (id, file_name, file_path, file_hash, file_type, parser_version)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO documents
+         (id, file_name, file_path, file_hash, file_type, parser_version, status, last_error, page_count)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(document.id)
     .bind(&document.file_name)
@@ -160,6 +283,9 @@ pub async fn insert_document_tx(
     .bind(&document.file_hash)
     .bind(&document.file_type)
     .bind(document.parser_version)
+    .bind(&document.status)
+    .bind(&document.last_error)
+    .bind(document.page_count)
     .execute(&mut **tx)
     .await?;
 
@@ -176,13 +302,19 @@ pub async fn update_document_tx(
              file_hash = $2,
              file_type = $3,
              parser_version = $4,
-             updated_at = $5
-         WHERE id = $6",
+             status = $5,
+             last_error = $6,
+             page_count = $7,
+             updated_at = $8
+         WHERE id = $9",
     )
     .bind(&document.file_name)
     .bind(&document.file_hash)
     .bind(&document.file_type)
     .bind(document.parser_version)
+    .bind(&document.status)
+    .bind(&document.last_error)
+    .bind(document.page_count)
     .bind(document.updated_at)
     .bind(document.id)
     .execute(&mut **tx)

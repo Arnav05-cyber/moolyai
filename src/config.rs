@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub db_acquire_timeout: Duration,
     pub backup_max_operations: usize,
     pub shell_timeout: Duration,
+    pub api_host: String,
+    pub api_port: u16,
 }
 
 impl AppConfig {
@@ -92,6 +94,8 @@ impl AppConfig {
             db_acquire_timeout: Duration::from_secs(parse_env("DB_ACQUIRE_TIMEOUT_SECS", 10u64)?),
             backup_max_operations: parse_env("BACKUP_MAX_OPERATIONS", 50usize)?.max(1),
             shell_timeout: Duration::from_secs(parse_env("SHELL_TIMEOUT_SECS", 60u64)?.max(1)),
+            api_host: env::var("API_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
+            api_port: parse_env("API_PORT", 3001u16)?,
         })
     }
 }
