@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Clock,
   Database,
@@ -36,7 +36,7 @@ import type {
 import { ConfirmModal } from "../components/ConfirmModal";
 import { FolderConsentModal } from "../components/FolderConsentModal";
 import type { ThemeMode } from "../store/theme";
-import { pickFolderNative } from "../utils/tauri";
+import { isTauriRuntime, pickFolderNative } from "../utils/tauri";
 
 interface SettingsViewProps {
   themeMode: ThemeMode;
@@ -92,6 +92,7 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [folderInput, setFolderInput] = useState("");
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const [backups, setBackups] = useState<BackupItem[]>([]);
   const [evalResult, setEvalResult] = useState<EvalSummary | null>(null);
   const [evalRunning, setEvalRunning] = useState(false);
@@ -221,14 +222,21 @@ export function SettingsView({
   };
 
   const handleChangeFolder = async () => {
+    const trimmed = folderInput.trim();
     const picked = await pickFolderNative();
     if (picked) {
       setFolderInput(picked);
       await applyFolder(picked);
       return;
     }
-    if (folderInput.trim() && folderInput.trim() !== settings?.watched_folder) {
-      await applyFolder(folderInput.trim());
+    if (trimmed && trimmed !== settings?.watched_folder) {
+      await applyFolder(trimmed);
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setError("Native folder picker is only available in the desktop app. Type the folder path above, then click Change folder.");
+      folderInputRef.current?.focus();
+      folderInputRef.current?.select();
     }
   };
 
@@ -631,6 +639,7 @@ export function SettingsView({
             </div>
             <div className="mt-4 flex items-center gap-2.5">
               <input
+                ref={folderInputRef}
                 type="text"
                 value={folderInput}
                 onChange={(e) => setFolderInput(e.target.value)}
@@ -716,13 +725,13 @@ export function SettingsView({
             </select>
           </section>
 
-          {/* Retrieval & quality tuning */}
+          {/* Retrieval tuning */}
           <section className="rounded-xl border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] p-6">
             <h2 className="text-[15px] font-semibold text-[var(--color-ink)]">
-              Retrieval quality &amp; tuning
+              Retrieval
             </h2>
             <p className="mt-1 text-[13.5px] text-[var(--color-ink-muted)]">
-              Control how many passages are retrieved and how hybrid ranking, query expansion, and reranking work.
+              Choose how many passages Folio retrieves per answer. Hybrid search, query expansion, and reranking stay on automatically.
             </p>
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-outline-variant)] pt-4">
@@ -758,93 +767,31 @@ export function SettingsView({
               </div>
             </div>
 
-            <div className="mt-4 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-[13.5px] text-[var(--color-ink)]">
-                  Query expansion
-                </div>
-                <div className="text-[12.5px] text-[var(--color-ink-muted)]">
-                  Fuse a keyword-only query variant with RRF to improve recall.
-                </div>
-              </div>
-              <ToggleSwitch
-                label="Query expansion"
-                checked={settings?.query_expansion_enabled ?? true}
-                disabled={!settings}
-                onChange={(next) =>
-                  void patchSettings(
-                    { query_expansion_enabled: next },
-                    `Query expansion ${next ? "enabled" : "disabled"}.`,
-                  )
-                }
-              />
-            </div>
-
-            <div className="mt-4 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-[13.5px] text-[var(--color-ink)]">
-                  Lexical reranking
-                </div>
-                <div className="text-[12.5px] text-[var(--color-ink-muted)]">
-                  Boost chunks that lexically overlap the question terms.
-                </div>
-              </div>
-              <ToggleSwitch
-                label="Lexical reranking"
-                checked={settings?.rerank_enabled ?? true}
-                disabled={!settings}
-                onChange={(next) =>
-                  void patchSettings(
-                    { rerank_enabled: next },
-                    `Reranking ${next ? "enabled" : "disabled"}.`,
-                  )
-                }
-              />
-            </div>
-
             {settings && (
-              <div className="mt-4 grid grid-cols-2 gap-4 border-t border-[var(--color-outline-variant)] pt-4">
-                <label className="flex flex-col gap-1.5 text-[12.5px] text-[var(--color-ink-muted)]">
-                  RRF constant (k)
-                  <input
-                    key={`rrf-${settings.rrf_k}`}
-                    type="number"
-                    min={1}
-                    max={1000}
-                    step={1}
-                    defaultValue={settings.rrf_k}
-                    onBlur={(e) => {
-                      const value = Number(e.target.value);
-                      if (Number.isFinite(value) && value !== settings.rrf_k) {
-                        void patchSettings(
-                          { rrf_k: value },
-                          "RRF constant updated.",
-                        );
-                      }
-                    }}
-                    className="rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] px-3 py-1.5 font-mono text-[13px] text-[var(--color-ink)] focus:border-[#9eb4a6] focus:outline-none"
-                  />
-                </label>
-                <label className="flex flex-col gap-1.5 text-[12.5px] text-[var(--color-ink-muted)]">
-                  Max chunks per document
-                  <select
-                    value={settings.max_chunks_per_doc}
-                    onChange={(e) =>
-                      void patchSettings(
-                        { max_chunks_per_doc: Number(e.target.value) },
-                        "Per-document chunk cap updated.",
-                      )
-                    }
-                    className="rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] px-3 py-1.5 font-mono text-[13px] text-[var(--color-ink)] focus:border-[#9eb4a6] focus:outline-none"
-                  >
-                    {[1, 2, 3, 4, 5].map((n) => (
-                      <option key={n} value={n}>
-                        {n}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
+              <label className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-outline-variant)] pt-4 text-[13.5px] text-[var(--color-ink)]">
+                <span>
+                  Max passages per document
+                  <span className="mt-0.5 block text-[12px] text-[var(--color-ink-muted)]">
+                    Keeps one long document from filling every result slot.
+                  </span>
+                </span>
+                <select
+                  value={settings.max_chunks_per_doc}
+                  onChange={(e) =>
+                    void patchSettings(
+                      { max_chunks_per_doc: Number(e.target.value) },
+                      "Per-document passage cap updated.",
+                    )
+                  }
+                  className="rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] px-3 py-1.5 font-mono text-[13px] text-[var(--color-ink)] focus:border-[#9eb4a6] focus:outline-none"
+                >
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
           </section>
 
@@ -856,7 +803,7 @@ export function SettingsView({
                   Response cache &amp; cost controls
                 </h2>
                 <p className="mt-1 text-[13.5px] text-[var(--color-ink-muted)]">
-                  Cache side-effect-free answers in memory with a persistent PostgreSQL mirror that survives restarts. Mutating requests always bypass the cache.
+                  Cache side-effect-free answers in memory with a persistent PostgreSQL mirror that survives restarts. Hits require the same question, model, filters, and conversation context ? try a new chat to reuse an earlier cached answer. Mutating requests always bypass the cache.
                 </p>
               </div>
               <ToggleSwitch
