@@ -55,6 +55,7 @@ pub struct ChatResponseDto {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached: bool,
+    pub budget_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +183,10 @@ pub struct SettingsResponseDto {
     pub rerank_enabled: bool,
     pub rrf_k: f64,
     pub max_chunks_per_doc: usize,
+    pub daily_token_budget: u64,
+    pub monthly_cost_budget_usd: f64,
+    pub budget_warn_ratio: f64,
+    pub budget_enforcement: String,
     pub parser_version: i32,
     pub indexed_count: i64,
     pub processing_count: i64,
@@ -198,6 +203,10 @@ pub struct UpdateSettingsRequest {
     pub rerank_enabled: Option<bool>,
     pub rrf_k: Option<f64>,
     pub max_chunks_per_doc: Option<usize>,
+    pub daily_token_budget: Option<u64>,
+    pub monthly_cost_budget_usd: Option<f64>,
+    pub budget_warn_ratio: Option<f64>,
+    pub budget_enforcement: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +346,8 @@ pub struct EvalDatasetDto {
 
 #[derive(Debug, Serialize)]
 pub struct CacheStatsDto {
+    pub cache_backend: &'static str,
+    pub persisted_response_entries: u64,
     pub query_entries: u64,
     pub retrieval_entries: u64,
     pub response_entries: u64,
@@ -420,4 +431,46 @@ fn default_schedule_enabled() -> bool {
 #[derive(Debug, Deserialize)]
 pub struct UpdateScheduleRequest {
     pub enabled: bool,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct UsageSummaryDto {
+    pub today_input_tokens: u64,
+    pub today_output_tokens: u64,
+    pub today_total_tokens: u64,
+    pub today_requests: u64,
+    pub month_cost_usd: f64,
+    pub month_requests: u64,
+    pub total_requests: u64,
+    pub cached_requests: u64,
+    pub cached_input_tokens_saved: u64,
+    pub cached_output_tokens_saved: u64,
+    pub daily_token_budget: u64,
+    pub monthly_cost_budget_usd: f64,
+    pub budget_warn_ratio: f64,
+    pub budget_enforcement: String,
+    pub budget_state: &'static str,
+    pub budget_blocked: bool,
+    pub budget_message: Option<String>,
+    pub daily_remaining_tokens: Option<u64>,
+    pub monthly_remaining_usd: Option<f64>,
+    pub cache_backend: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageEventDto {
+    pub id: Uuid,
+    pub mode: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub cached: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UsageEventsQuery {
+    pub limit: Option<i64>,
 }

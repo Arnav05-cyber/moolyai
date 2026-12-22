@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::models::chunk::Chunk;
 
 /// Enriched retrieval result joined with source document metadata and ranking scores.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct RetrievedChunk {
     #[allow(dead_code)]
     pub chunk_id: Uuid,

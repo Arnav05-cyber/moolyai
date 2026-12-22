@@ -227,6 +227,7 @@ export function App() {
               outputTokens: resp.output_tokens,
               cached: resp.cached,
             },
+            budgetWarning: resp.budget_warning ?? null,
             createdAt: Date.now(),
           };
 

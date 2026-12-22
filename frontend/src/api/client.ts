@@ -11,6 +11,8 @@ import type {
   EvalRun,
   ReportSchedule,
   UndoSessionResponse,
+  UsageEvent,
+  UsageSummary,
   WorkspaceStatus,
   ChatJobResponse,
   ChatJobStart,
@@ -187,6 +189,16 @@ export const api = {
 
   clearCache: () =>
     request<CacheStats>("/api/cache/clear", {
+      method: "POST",
+    }),
+
+  getUsageSummary: () => request<UsageSummary>("/api/usage/summary"),
+
+  listUsageEvents: (limit = 50) =>
+    request<UsageEvent[]>(`/api/usage/events?limit=${limit}`),
+
+  resetUsage: () =>
+    request<ActionAck>("/api/usage/reset", {
       method: "POST",
     }),
 

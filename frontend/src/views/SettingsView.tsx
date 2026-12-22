@@ -29,6 +29,8 @@ import type {
   FolderPreview,
   ReportSchedule,
   SettingsResponse,
+  UsageEvent,
+  UsageSummary,
   WorkspaceStatus,
 } from "../api/types";
 import { ConfirmModal } from "../components/ConfirmModal";
@@ -97,6 +99,15 @@ export function SettingsView({
   const [evalDataset, setEvalDataset] = useState("eval/sample_dataset.json");
   const [evalHistory, setEvalHistory] = useState<EvalRun[]>([]);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+  const [usage, setUsage] = useState<UsageSummary | null>(null);
+  const [usageEvents, setUsageEvents] = useState<UsageEvent[]>([]);
+  const [dailyBudgetInput, setDailyBudgetInput] = useState("0");
+  const [monthlyBudgetInput, setMonthlyBudgetInput] = useState("0");
+  const [warnRatioInput, setWarnRatioInput] = useState("0.8");
+  const [enforcementInput, setEnforcementInput] = useState("warn");
+  const [savingBudget, setSavingBudget] = useState(false);
+  const [resettingUsage, setResettingUsage] = useState(false);
+  const [resetUsageModalOpen, setResetUsageModalOpen] = useState(false);
   const [workspaceStatus, setWorkspaceStatus] = useState<WorkspaceStatus | null>(null);
   const [templates, setTemplates] = useState<ActionTemplate[]>([]);
   const [templateId, setTemplateId] = useState("meeting_notes");
@@ -131,6 +142,8 @@ export function SettingsView({
         data,
         backupList,
         cache,
+        usageSummary,
+        events,
         ws,
         datasets,
         history,
@@ -140,6 +153,8 @@ export function SettingsView({
         api.getSettings(),
         api.listBackups().catch(() => [] as BackupItem[]),
         api.getCacheStats().catch(() => null),
+        api.getUsageSummary().catch(() => null),
+        api.listUsageEvents(20).catch(() => [] as UsageEvent[]),
         api.getWorkspaceStatus().catch(() => null),
         api.listEvalDatasets().catch(() => [] as EvalDataset[]),
         api.listEvalHistory().catch(() => [] as EvalRun[]),
@@ -149,6 +164,12 @@ export function SettingsView({
       setSettings(data);
       setBackups(backupList);
       setCacheStats(cache);
+      setUsage(usageSummary);
+      setUsageEvents(events);
+      setDailyBudgetInput(String(data.daily_token_budget));
+      setMonthlyBudgetInput(String(data.monthly_cost_budget_usd));
+      setWarnRatioInput(String(data.budget_warn_ratio));
+      setEnforcementInput(data.budget_enforcement);
       setWorkspaceStatus(ws);
       setEvalDatasets(datasets);
       setEvalHistory(history);
@@ -302,11 +323,71 @@ export function SettingsView({
     try {
       const stats = await api.clearCache();
       setCacheStats(stats);
-      flashNotice("Caches cleared and token counters reset.");
+      flashNotice("Caches cleared. Usage history was preserved.");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to clear caches");
     } finally {
       setClearingCache(false);
+    }
+  };
+
+
+  const handleSaveBudget = async () => {
+    const daily = Number(dailyBudgetInput);
+    const monthly = Number(monthlyBudgetInput);
+    const ratio = Number(warnRatioInput);
+    if (!Number.isFinite(daily) || daily < 0 || !Number.isFinite(monthly) || monthly < 0 || !Number.isFinite(ratio)) {
+      setError("Enter valid non-negative budget numbers.");
+      return;
+    }
+    setSavingBudget(true);
+    setError(null);
+    try {
+      const updated = await api.updateSettings({
+        daily_token_budget: Math.floor(daily),
+        monthly_cost_budget_usd: monthly,
+        budget_warn_ratio: Math.min(1, Math.max(0.1, ratio)),
+        budget_enforcement: enforcementInput,
+      });
+      setSettings(updated);
+      onSettingsUpdated(updated);
+      setDailyBudgetInput(String(updated.daily_token_budget));
+      setMonthlyBudgetInput(String(updated.monthly_cost_budget_usd));
+      setWarnRatioInput(String(updated.budget_warn_ratio));
+      setEnforcementInput(updated.budget_enforcement);
+      const [summary, events] = await Promise.all([
+        api.getUsageSummary().catch(() => null),
+        api.listUsageEvents(20).catch(() => [] as UsageEvent[]),
+      ]);
+      setUsage(summary);
+      setUsageEvents(events);
+      flashNotice("Usage budgets updated.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to update budgets");
+    } finally {
+      setSavingBudget(false);
+    }
+  };
+
+  const handleResetUsage = async () => {
+    setResettingUsage(true);
+    setError(null);
+    try {
+      await api.resetUsage();
+      setResetUsageModalOpen(false);
+      const [summary, events, stats] = await Promise.all([
+        api.getUsageSummary().catch(() => null),
+        api.listUsageEvents(20).catch(() => [] as UsageEvent[]),
+        api.getCacheStats().catch(() => null),
+      ]);
+      setUsage(summary);
+      setUsageEvents(events);
+      setCacheStats(stats);
+      flashNotice("Usage history and spend counters reset.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to reset usage history");
+    } finally {
+      setResettingUsage(false);
     }
   };
 
@@ -775,7 +856,7 @@ export function SettingsView({
                   Response cache &amp; cost controls
                 </h2>
                 <p className="mt-1 text-[13.5px] text-[var(--color-ink-muted)]">
-                  Cache side-effect-free answers in memory. Mutating requests (edits, creates, schedules) always bypass the cache.
+                  Cache side-effect-free answers in memory with a persistent PostgreSQL mirror that survives restarts. Mutating requests always bypass the cache.
                 </p>
               </div>
               <ToggleSwitch
@@ -804,12 +885,12 @@ export function SettingsView({
                     </div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-[var(--color-ink-muted)]">Entries</div>
+                    <div className="text-[11px] text-[var(--color-ink-muted)]">Cached responses</div>
                     <div className="text-[15px] font-semibold text-[var(--color-ink)]">
                       {cacheStats.response_entries}
                     </div>
                     <div className="text-[10.5px] text-[var(--color-ink-muted)]">
-                      {cacheStats.retrieval_entries} retrieval / {cacheStats.query_entries} query
+                      {cacheStats.persisted_response_entries} persisted ({cacheStats.cache_backend})
                     </div>
                   </div>
                   <div>
@@ -829,7 +910,7 @@ export function SettingsView({
                       {cacheStats.saved_input_tokens + cacheStats.saved_output_tokens}
                     </div>
                     <div className="text-[10.5px] text-[var(--color-ink-muted)]">
-                      corpus v{cacheStats.corpus_version}
+                      corpus v{cacheStats.corpus_version} | {cacheStats.retrieval_entries} retrieval / {cacheStats.query_entries} query
                     </div>
                   </div>
                 </div>
@@ -845,10 +926,221 @@ export function SettingsView({
                     ) : (
                       <Trash2 className="h-3.5 w-3.5" />
                     )}
-                    Clear caches &amp; reset counters
+                    Clear response caches
                   </button>
                 </div>
               </>
+            )}
+
+            {usage && (
+              <div className="mt-5 border-t border-[var(--color-outline-variant)] pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[13.5px] font-semibold text-[var(--color-ink)]">
+                      Usage &amp; budgets
+                    </h3>
+                    <p className="mt-0.5 text-[12px] text-[var(--color-ink-muted)]">
+                      Tracked in PostgreSQL across restarts. Cache hits add zero spend.
+                    </p>
+                  </div>
+                  <span className={`rounded px-2 py-0.5 font-mono text-[10.5px] ${
+                    usage.budget_state === "blocked"
+                      ? "bg-[var(--color-error-container)] text-[var(--color-error)]"
+                      : usage.budget_state === "warning"
+                        ? "bg-[#fff3e0] text-[#8a5a12]"
+                        : "bg-[var(--color-secondary-container)] text-[var(--color-primary)]"
+                  }`}>
+                    {usage.budget_state}
+                  </span>
+                </div>
+
+                {usage.budget_message && (
+                  <div className={`mt-3 rounded-lg border px-3.5 py-2.5 text-[12.5px] ${
+                    usage.budget_blocked
+                      ? "border-[#f2c8c8] bg-[var(--color-error-container)] text-[var(--color-error)]"
+                      : "border-[#f0d8c0] bg-[#fff7ee] text-[#7a4a18]"
+                  }`}>
+                    {usage.budget_message}
+                  </div>
+                )}
+
+                <div className="mt-3 grid grid-cols-4 gap-3 rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface)] p-4 font-mono text-[12px]">
+                  <div>
+                    <div className="text-[11px] text-[var(--color-ink-muted)]">Today tokens</div>
+                    <div className="text-[15px] font-semibold text-[var(--color-ink)]">
+                      {usage.today_total_tokens}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--color-ink-muted)]">
+                      {usage.today_input_tokens} in / {usage.today_output_tokens} out | {usage.today_requests} calls
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--color-ink-muted)]">This month est.</div>
+                    <div className="text-[15px] font-semibold text-[var(--color-ink)]">
+                      ${usage.month_cost_usd.toFixed(4)}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--color-ink-muted)]">
+                      {usage.month_requests} calls
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--color-ink-muted)]">Cache savings</div>
+                    <div className="text-[15px] font-semibold text-[var(--color-primary)]">
+                      {usage.cached_input_tokens_saved + usage.cached_output_tokens_saved}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--color-ink-muted)]">
+                      {usage.cached_requests} cached hits
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-[var(--color-ink-muted)]">All-time requests</div>
+                    <div className="text-[15px] font-semibold text-[var(--color-ink)]">
+                      {usage.total_requests}
+                    </div>
+                    <div className="text-[10.5px] text-[var(--color-ink-muted)]">
+                      backend: {usage.cache_backend}
+                    </div>
+                  </div>
+                </div>
+
+                {usage.daily_token_budget > 0 && (
+                  <div className="mt-3">
+                    <div className="flex justify-between text-[11.5px] text-[var(--color-ink-muted)]">
+                      <span>Daily token budget</span>
+                      <span className="font-mono">
+                        {usage.today_total_tokens} / {usage.daily_token_budget}
+                      </span>
+                    </div>
+                    <div className="mt-1 h-2 overflow-hidden rounded-full bg-[var(--color-surface-container)]">
+                      <div
+                        className={`h-full rounded-full ${
+                          usage.budget_blocked ? "bg-[var(--color-error)]" : "bg-[var(--color-primary)]"
+                        }`}
+                        style={{ width: `${Math.min(100, (usage.today_total_tokens / usage.daily_token_budget) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {usage.monthly_cost_budget_usd > 0 && (
+                  <div className="mt-3">
+                    <div className="flex justify-between text-[11.5px] text-[var(--color-ink-muted)]">
+                      <span>Monthly cost budget</span>
+                      <span className="font-mono">
+                        ${usage.month_cost_usd.toFixed(4)} / ${usage.monthly_cost_budget_usd.toFixed(2)}
+                      </span>
+                    </div>
+                    <div className="mt-1 h-2 overflow-hidden rounded-full bg-[var(--color-surface-container)]">
+                      <div
+                        className={`h-full rounded-full ${
+                          usage.budget_blocked ? "bg-[var(--color-error)]" : "bg-[var(--color-primary)]"
+                        }`}
+                        style={{ width: `${Math.min(100, (usage.month_cost_usd / usage.monthly_cost_budget_usd) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="mt-4 grid grid-cols-2 gap-3 rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface)] p-4">
+                  <label className="flex flex-col gap-1 text-[11.5px] text-[var(--color-ink-muted)]">
+                    Daily token budget (0 = unlimited)
+                    <input
+                      type="number"
+                      min={0}
+                      step={1000}
+                      value={dailyBudgetInput}
+                      onChange={(e) => setDailyBudgetInput(e.target.value)}
+                      className="rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] px-3 py-1.5 font-mono text-[13px] text-[var(--color-ink)] focus:border-[#9eb4a6] focus:outline-none"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[11.5px] text-[var(--color-ink-muted)]">
+                    Monthly cost budget in USD (0 = unlimited)
+                    <input
+                      type="number"
+                      min={0}
+                      step={0.5}
+                      value={monthlyBudgetInput}
+                      onChange={(e) => setMonthlyBudgetInput(e.target.value)}
+                      className="rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] px-3 py-1.5 font-mono text-[13px] text-[var(--color-ink)] focus:border-[#9eb4a6] focus:outline-none"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[11.5px] text-[var(--color-ink-muted)]">
+                    Warn at fraction of budget (0.1 - 1.0)
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={1}
+                      step={0.05}
+                      value={warnRatioInput}
+                      onChange={(e) => setWarnRatioInput(e.target.value)}
+                      className="rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] px-3 py-1.5 font-mono text-[13px] text-[var(--color-ink)] focus:border-[#9eb4a6] focus:outline-none"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1 text-[11.5px] text-[var(--color-ink-muted)]">
+                    When budget is reached
+                    <select
+                      value={enforcementInput}
+                      onChange={(e) => setEnforcementInput(e.target.value)}
+                      className="rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] px-3 py-1.5 text-[13px] text-[var(--color-ink)] focus:border-[#9eb4a6] focus:outline-none"
+                    >
+                      <option value="warn">Warn and continue</option>
+                      <option value="block">Block new model calls</option>
+                    </select>
+                  </label>
+                  <div className="col-span-2 flex justify-end">
+                    <button
+                      type="button"
+                      disabled={savingBudget}
+                      onClick={() => void handleSaveBudget()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--color-primary-btn)] px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:bg-[var(--color-primary-btn-hover)] disabled:opacity-50"
+                    >
+                      {savingBudget && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      Save budgets
+                    </button>
+                  </div>
+                </div>
+
+                {usageEvents.length > 0 && (
+                  <div className="mt-4">
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="text-[12px] font-medium text-[var(--color-ink-muted)]">
+                        Recent usage
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setResetUsageModalOpen(true)}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--color-ink-muted)] hover:text-[var(--color-error)]"
+                      >
+                        Reset usage history
+                      </button>
+                    </div>
+                    <div className="divide-y divide-[var(--color-outline-variant)] rounded-lg border border-[var(--color-outline-variant)]">
+                      {usageEvents.slice(0, 8).map((ev) => (
+                        <div
+                          key={ev.id}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 font-mono text-[11px]"
+                        >
+                          <span className="flex items-center gap-2 text-[var(--color-ink)]">
+                            {ev.cached && (
+                              <span className="rounded bg-[var(--color-secondary-container)] px-1.5 py-0.5 text-[10px] text-[var(--color-primary)]">
+                                cached
+                              </span>
+                            )}
+                            <span>{ev.mode}</span>
+                            <span className="text-[var(--color-ink-muted)]">{ev.model}</span>
+                          </span>
+                          <span className="text-[var(--color-ink-muted)]">
+                            {ev.input_tokens} in / {ev.output_tokens} out | ${ev.estimated_cost_usd.toFixed(5)}
+                          </span>
+                          <span className="text-[var(--color-ink-muted)]">
+                            {formatTime(ev.created_at)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
           </section>
 
@@ -1385,6 +1677,17 @@ export function SettingsView({
           </section>
         </div>
       </div>
+
+      <ConfirmModal
+        open={resetUsageModalOpen}
+        title="Reset usage history?"
+        description="This permanently deletes the token/cost usage ledger from PostgreSQL and resets budget tracking. Cached responses are not affected. This cannot be undone."
+        confirmLabel="Reset usage"
+        destructive
+        busy={resettingUsage}
+        onCancel={() => setResetUsageModalOpen(false)}
+        onConfirm={() => void handleResetUsage()}
+      />
 
       <ConfirmModal
         open={clearModalOpen}

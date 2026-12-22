@@ -45,6 +45,7 @@ export interface ChatResponse {
   input_tokens: number;
   output_tokens: number;
   cached: boolean;
+  budget_warning: string | null;
 }
 
 export interface PendingApproval {
@@ -149,6 +150,10 @@ export interface SettingsResponse {
   rerank_enabled: boolean;
   rrf_k: number;
   max_chunks_per_doc: number;
+  daily_token_budget: number;
+  monthly_cost_budget_usd: number;
+  budget_warn_ratio: number;
+  budget_enforcement: string;
   parser_version: number;
   indexed_count: number;
   processing_count: number;
@@ -164,6 +169,10 @@ export interface UpdateSettingsRequest {
   rerank_enabled?: boolean;
   rrf_k?: number;
   max_chunks_per_doc?: number;
+  daily_token_budget?: number;
+  monthly_cost_budget_usd?: number;
+  budget_warn_ratio?: number;
+  budget_enforcement?: string;
 }
 
 export interface FolderPreview {
@@ -259,6 +268,8 @@ export interface ActionAck {
 
 
 export interface CacheStats {
+  cache_backend: string;
+  persisted_response_entries: number;
   query_entries: number;
   retrieval_entries: number;
   response_entries: number;
@@ -270,6 +281,40 @@ export interface CacheStats {
   saved_input_tokens: number;
   saved_output_tokens: number;
   corpus_version: number;
+}
+
+export interface UsageSummary {
+  today_input_tokens: number;
+  today_output_tokens: number;
+  today_total_tokens: number;
+  today_requests: number;
+  month_cost_usd: number;
+  month_requests: number;
+  total_requests: number;
+  cached_requests: number;
+  cached_input_tokens_saved: number;
+  cached_output_tokens_saved: number;
+  daily_token_budget: number;
+  monthly_cost_budget_usd: number;
+  budget_warn_ratio: number;
+  budget_enforcement: string;
+  budget_state: "ok" | "warning" | "blocked";
+  budget_blocked: boolean;
+  budget_message: string | null;
+  daily_remaining_tokens: number | null;
+  monthly_remaining_usd: number | null;
+  cache_backend: string;
+}
+
+export interface UsageEvent {
+  id: string;
+  mode: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  cached: boolean;
+  created_at: string;
 }
 
 export interface WorkspaceStatus {

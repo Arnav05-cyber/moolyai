@@ -7,7 +7,9 @@ use rig_core::DynModel;
 use tracing::{debug, warn};
 
 use crate::actions::ActionService;
-use crate::cache::{normalize_cache_key, sha256_hex, CachedChatResponse, RagCache};
+use crate::cache::{
+    normalize_cache_key, sha256_hex, BudgetExceeded, CachedChatResponse, RagCache,
+};
 use crate::repository::chunk_repository::RetrievedChunk;
 use crate::runtime::RuntimeSettings;
 use crate::services::rag_service::{
@@ -90,6 +92,7 @@ pub struct ChatResponse {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached: bool,
+    pub budget_warning: Option<String>,
 }
 
 const PROMPT_VERSION: &str = "folio-v3-2026-12";
@@ -160,6 +163,52 @@ impl ChatService {
             .response_cache_enabled
     }
 
+    /// Returns `(workspace_path, warning_message)` or a hard-budget error.
+    async fn budget_preflight(&self) -> Result<(String, Option<String>), BudgetExceeded> {
+        let settings = self.runtime_settings.read().await.clone();
+        let workspace_path = settings.watched_folder.to_string_lossy().to_string();
+        let status = self
+            .cache
+            .budget_status(
+                settings.daily_token_budget,
+                settings.monthly_cost_budget_usd,
+                settings.budget_warn_ratio,
+                &settings.budget_enforcement,
+            )
+            .await;
+        if status.blocked {
+            return Err(BudgetExceeded {
+                message: status
+                    .message
+                    .unwrap_or_else(|| "Usage budget reached.".to_string()),
+            });
+        }
+        let warning = if status.state == "warning" {
+            status.message
+        } else {
+            None
+        };
+        Ok((workspace_path, warning))
+    }
+
+    async fn post_call_budget_warning(&self) -> Option<String> {
+        let settings = self.runtime_settings.read().await.clone();
+        let status = self
+            .cache
+            .budget_status(
+                settings.daily_token_budget,
+                settings.monthly_cost_budget_usd,
+                settings.budget_warn_ratio,
+                &settings.budget_enforcement,
+            )
+            .await;
+        if status.state == "warning" || status.blocked {
+            status.message
+        } else {
+            None
+        }
+    }
+
     pub async fn answer(
         &self,
         question: &str,
@@ -199,7 +248,16 @@ impl ChatService {
     ) -> Result<ChatResponse> {
         let model = model_override.unwrap_or_else(|| self.model.clone());
         let used_rag = needs_retrieval(question);
+        self.cache.sync_persisted_corpus().await;
         let source_registry = SourceRegistry::new();
+        let workspace_path = self
+            .runtime_settings
+            .read()
+            .await
+            .watched_folder
+            .to_string_lossy()
+            .to_string();
+        let mut budget_warning: Option<String> = None;
         let cache_enabled = self.response_cache_enabled().await;
         let cacheable_turn = cache_enabled && !looks_like_mutating_request(question);
         let history_digest = history_digest(history);
@@ -222,6 +280,16 @@ impl ChatService {
         if let Some(key) = response_key.as_deref() {
             if let Some(cached) = self.cache.get_response(key).await {
                 debug!(question = %question, "Agent response cache hit");
+                self.cache
+                    .record_usage_event(
+                        "agent",
+                        model_key,
+                        Some(&workspace_path),
+                        cached.input_tokens,
+                        cached.output_tokens,
+                        true,
+                    )
+                    .await;
                 return Ok(ChatResponse {
                     answer: cached.answer,
                     used_rag: cached.used_rag,
@@ -231,9 +299,13 @@ impl ChatService {
                     input_tokens: cached.input_tokens,
                     output_tokens: cached.output_tokens,
                     cached: true,
+                    budget_warning,
                 });
             }
         }
+
+        let (_, preflight_warning) = self.budget_preflight().await?;
+        budget_warning = preflight_warning;
 
         let (effective_query, retrieved) = if used_rag {
             let search_query = if !history.is_empty() && looks_like_followup(question) {
@@ -339,7 +411,17 @@ impl ChatService {
         let answer = response.output().to_string();
         let input_tokens = response.usage.input_tokens.unwrap_or(0);
         let output_tokens = response.usage.output_tokens.unwrap_or(0);
-        self.cache.record_usage(input_tokens, output_tokens);
+        self.cache
+            .record_usage_event(
+                "agent",
+                model_key,
+                Some(&workspace_path),
+                input_tokens,
+                output_tokens,
+                false,
+            )
+            .await;
+        budget_warning = self.post_call_budget_warning().await.or(budget_warning);
         let touched_paths = actions.take_touched_paths().await;
 
         // Only surface sources that the answer actually cited with [Source N],
@@ -353,6 +435,9 @@ impl ChatService {
                 self.cache
                     .insert_response(
                         key,
+                        "agent",
+                        model_key,
+                        Some(&workspace_path),
                         CachedChatResponse {
                             answer: answer.clone(),
                             used_rag,
@@ -376,6 +461,7 @@ impl ChatService {
             input_tokens,
             output_tokens,
             cached: false,
+            budget_warning,
         })
     }
 
@@ -410,6 +496,15 @@ impl ChatService {
     ) -> Result<ChatResponse> {
         let model = model_override.unwrap_or_else(|| self.model.clone());
         let used_rag = needs_retrieval(question);
+        self.cache.sync_persisted_corpus().await;
+        let workspace_path = self
+            .runtime_settings
+            .read()
+            .await
+            .watched_folder
+            .to_string_lossy()
+            .to_string();
+        let mut budget_warning: Option<String> = None;
         let cache_enabled = self.response_cache_enabled().await;
         let history_digest = history_digest(history);
         let tuning_signature = self.rag_service.current_tuning().signature();
@@ -431,6 +526,16 @@ impl ChatService {
         if let Some(key) = response_key.as_deref() {
             if let Some(cached) = self.cache.get_response(key).await {
                 debug!(question = %question, "RAG response cache hit");
+                self.cache
+                    .record_usage_event(
+                        "rag",
+                        model_key,
+                        Some(&workspace_path),
+                        cached.input_tokens,
+                        cached.output_tokens,
+                        true,
+                    )
+                    .await;
                 return Ok(ChatResponse {
                     answer: cached.answer,
                     used_rag: cached.used_rag,
@@ -440,9 +545,13 @@ impl ChatService {
                     input_tokens: cached.input_tokens,
                     output_tokens: cached.output_tokens,
                     cached: true,
+                    budget_warning,
                 });
             }
         }
+
+        let (_, preflight_warning) = self.budget_preflight().await?;
+        budget_warning = preflight_warning;
 
         let (effective_query, sources) = if used_rag {
             let search_query = if !history.is_empty() && looks_like_followup(question) {
@@ -501,7 +610,17 @@ Grounding & Security Rules:
         let answer = response.output().to_string();
         let input_tokens = response.usage.input_tokens.unwrap_or(0);
         let output_tokens = response.usage.output_tokens.unwrap_or(0);
-        self.cache.record_usage(input_tokens, output_tokens);
+        self.cache
+            .record_usage_event(
+                "rag",
+                model_key,
+                Some(&workspace_path),
+                input_tokens,
+                output_tokens,
+                false,
+            )
+            .await;
+        budget_warning = self.post_call_budget_warning().await.or(budget_warning);
         let cited_sources = filter_cited_sources(&answer, &sources);
         let used_rag = !cited_sources.is_empty();
 
@@ -509,6 +628,9 @@ Grounding & Security Rules:
             self.cache
                 .insert_response(
                     key,
+                    "rag",
+                    model_key,
+                    Some(&workspace_path),
                     CachedChatResponse {
                         answer: answer.clone(),
                         used_rag,
@@ -531,6 +653,7 @@ Grounding & Security Rules:
             input_tokens,
             output_tokens,
             cached: false,
+            budget_warning,
         })
     }
 

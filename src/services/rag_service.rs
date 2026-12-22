@@ -112,6 +112,7 @@ impl RagService {
             .filter(|p| !p.is_empty());
         let path_prefix = normalized_prefix.as_deref();
         let expected_dim = self.embedder_settings.expected_dim;
+        self.cache.sync_persisted_corpus().await;
         let tuning = self.current_tuning();
         let tuning_sig = tuning.signature();
 

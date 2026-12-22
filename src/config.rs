@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub retrieval_cache_ttl: Duration,
     pub response_cache_capacity: u64,
     pub response_cache_ttl: Duration,
+    pub cache_backend: String,
+    pub cache_cleanup_interval: Duration,
     pub db_max_connections: u32,
     pub db_acquire_timeout: Duration,
     pub backup_max_operations: usize,
@@ -98,6 +100,14 @@ impl AppConfig {
             response_cache_ttl: Duration::from_secs(parse_env(
                 "RESPONSE_CACHE_TTL_SECS",
                 900u64,
+            )?),
+            cache_backend: match env::var("CACHE_BACKEND") {
+                Ok(v) if v.trim().eq_ignore_ascii_case("memory") => "memory".to_string(),
+                _ => "postgres".to_string(),
+            },
+            cache_cleanup_interval: Duration::from_secs(parse_env(
+                "CACHE_CLEANUP_INTERVAL_SECS",
+                300u64,
             )?),
             db_max_connections: parse_env("DB_MAX_CONNECTIONS", 10u32)?.max(1),
             db_acquire_timeout: Duration::from_secs(parse_env("DB_ACQUIRE_TIMEOUT_SECS", 10u64)?),

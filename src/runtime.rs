@@ -37,6 +37,14 @@ fn default_max_chunks_per_doc() -> usize {
     2
 }
 
+fn default_budget_warn_ratio() -> f64 {
+    0.8
+}
+
+fn default_budget_enforcement() -> String {
+    "warn".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSettings {
     pub watched_folder: PathBuf,
@@ -59,6 +67,18 @@ pub struct RuntimeSettings {
     pub rrf_k: f64,
     #[serde(default = "default_max_chunks_per_doc")]
     pub max_chunks_per_doc: usize,
+    /// Daily token budget (0 = unlimited). Prompt-call tokens count; cache hits do not.
+    #[serde(default)]
+    pub daily_token_budget: u64,
+    /// Monthly estimated cost budget in USD (0 = unlimited).
+    #[serde(default)]
+    pub monthly_cost_budget_usd: f64,
+    /// Fraction of a budget at which warnings start (0.1..=1.0).
+    #[serde(default = "default_budget_warn_ratio")]
+    pub budget_warn_ratio: f64,
+    /// "warn" (allow over-budget calls with a warning) or "block" (reject calls).
+    #[serde(default = "default_budget_enforcement")]
+    pub budget_enforcement: String,
 }
 
 impl RuntimeSettings {
@@ -76,6 +96,21 @@ impl RuntimeSettings {
                 }
                 parsed.rrf_k = if parsed.rrf_k.is_finite() { parsed.rrf_k.clamp(1.0, 1000.0) } else { 60.0 };
                 parsed.max_chunks_per_doc = parsed.max_chunks_per_doc.clamp(1, 10);
+                parsed.monthly_cost_budget_usd = if parsed.monthly_cost_budget_usd.is_finite() {
+                    parsed.monthly_cost_budget_usd.max(0.0)
+                } else {
+                    0.0
+                };
+                parsed.budget_warn_ratio = if parsed.budget_warn_ratio.is_finite() {
+                    parsed.budget_warn_ratio.clamp(0.1, 1.0)
+                } else {
+                    0.8
+                };
+                if !parsed.budget_enforcement.eq_ignore_ascii_case("block") {
+                    parsed.budget_enforcement = "warn".to_string();
+                } else {
+                    parsed.budget_enforcement = "block".to_string();
+                }
                 return parsed;
             }
         }
@@ -90,6 +125,10 @@ impl RuntimeSettings {
             rerank_enabled: true,
             rrf_k: 60.0,
             max_chunks_per_doc: 2,
+            daily_token_budget: 0,
+            monthly_cost_budget_usd: 0.0,
+            budget_warn_ratio: 0.8,
+            budget_enforcement: "warn".to_string(),
         }
     }
 

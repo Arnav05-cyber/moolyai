@@ -97,6 +97,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/eval/datasets", get(routes::list_eval_datasets))
         .route("/api/cache/stats", get(routes::get_cache_stats))
         .route("/api/cache/clear", post(routes::clear_cache))
+        .route("/api/usage/summary", get(routes::get_usage_summary))
+        .route("/api/usage/events", get(routes::list_usage_events))
+        .route("/api/usage/reset", post(routes::reset_usage_counters))
         .route("/api/workspace/status", get(routes::workspace_status))
         .route(
             "/api/workspace/cleanup",

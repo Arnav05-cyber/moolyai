@@ -242,6 +242,27 @@ Committed and pushed to `main`:
 - `6316919` — `feat: harden RAG pipeline and add near-term retrieval, ingestion, citation, workspace, caching, and agent action features`
 - Remote: `https://github.com/Arnav05-cyber/moolyai.git`
 
+
+---
+
+## Medium-Term #1: Persistent Cache + Token/Cost Budgets
+
+- **PostgreSQL L2 response cache** (`migrations/20261223000000_persistent_cache_budgets.sql`):
+  - `response_cache` mirrors every side-effect-free response written to Moka L1; `get_response` is read-through (Moka -> Postgres -> hydrate Moka) and inserts are write-through.
+  - `cache_state` persists `corpus_version` across restarts and shares cache invalidation epochs across processes; `sync_persisted_corpus()` refreshes the local epoch before chat/retrieval so another process's clear/invalidate is respected without a restart.
+  - Expired rows are pruned by a background cleanup loop (`CACHE_CLEANUP_INTERVAL_SECS`, default 300s) and trimmed to `RESPONSE_CACHE_CAPACITY`; cache failures only log warnings.
+  - `CACHE_BACKEND=memory` disables the persistent mirror; default is `postgres`.
+- **Usage/spend ledger** (`usage_events`): append-only token/cost history used for budgets, summaries, and recent activity. `clear_cache` deletes cached responses only; usage history is reset solely via the separate confirmed `/api/usage/reset` action.
+- **Budgets**: daily token budget, monthly estimated-cost budget (USD), warning threshold fraction (0.1-1.0), and enforcement mode (`warn` by default, optional `block` returning HTTP 429 / job error only for new model calls; cached hits remain free and allowed). Budget settings live in `folio_settings.json` via `GET/PATCH /api/settings`.
+- **API**:
+  - `GET /api/cache/stats` now includes `cache_backend`, `persisted_response_entries`.
+  - `GET /api/usage/summary` returns today's tokens/requests, month-to-date estimated cost, cache savings, and evaluated budget status/message.
+  - `GET /api/usage/events?limit=50` returns recent usage events.
+  - `POST /api/usage/reset` resets usage history and counters.
+  - Chat responses include `budget_warning` (warn mode / post-call threshold crossings).
+- **Frontend**: Settings shows cache backend/persisted entries, usage summary, budget progress bars, editable budget controls + enforcement mode, recent usage events, separate clear-cache and reset-usage actions; Chat shows budget warnings inline with assistant messages.
+- **Tests**: 33 unit/integration tests (including an env-gated PostgreSQL persistence/restart/clear-preserves-usage test run with `FOLIO_TEST_DATABASE_URL`).
+
 ## Deferred
 
 Medium-term roadmap items were intentionally not implemented in this pass; they are left for a future planning/discussion cycle.

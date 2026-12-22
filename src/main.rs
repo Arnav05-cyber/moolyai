@@ -104,6 +104,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.response_cache_capacity,
         config.response_cache_ttl,
     ));
+    if config.cache_backend == "postgres" {
+        cache.attach_pool(pool.clone());
+        match cache.init_persistent_state().await {
+            Ok(version) => info!(corpus_version = version, "Persistent response cache + usage ledger enabled"),
+            Err(e) => warn!(error = %e, "Failed to initialize persistent cache state; continuing with in-memory cache"),
+        }
+    } else {
+        info!("CACHE_BACKEND=memory; persistent response cache disabled");
+    }
     let path_locks = Arc::new(PathLocks::default());
 
     let document_service = DocumentService::new(
@@ -113,7 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         cache.clone(),
         path_locks,
     );
-    let rag_service = RagService::new(pool.clone(), embedding_model, &config, cache);
+    let rag_service = RagService::new(pool.clone(), embedding_model, &config, cache.clone());
     rag_service.update_tuning(services::rag_service::RetrievalTuning {
         query_expansion_enabled: runtime_settings.query_expansion_enabled,
         rerank_enabled: runtime_settings.rerank_enabled,
@@ -183,6 +192,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // HTTP API server mode for Folio Desktop App & future NestJS gateway: `cargo run -- --serve`
     if has_flag("--serve") {
+        // Background pruning for the persistent response cache.
+        {
+            let cleanup_cache = rag_service.cache();
+            let cleanup_capacity = config.response_cache_capacity;
+            let cleanup_interval = config.cache_cleanup_interval;
+            tokio::spawn(async move {
+                cache::run_cache_cleanup_loop(cleanup_cache, cleanup_capacity, cleanup_interval)
+                    .await;
+            });
+        }
+
         // Background scheduler for user-defined scheduled reports.
         {
             let pool_loop = pool.clone();

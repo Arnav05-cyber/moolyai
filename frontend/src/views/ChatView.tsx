@@ -161,6 +161,11 @@ export function ChatView({
                         ))}
                       </div>
                     )}
+                    {msg.budgetWarning && (
+                      <div className="mt-2 rounded-lg border border-[#f0d8c0] bg-[#fff7ee] px-3 py-2 text-[12px] text-[#7a4a18]">
+                        {msg.budgetWarning}
+                      </div>
+                    )}
                     {msg.usage && (
                       <div className="mt-2 flex items-center gap-2 font-mono text-[10.5px] text-[var(--color-ink-muted)]">
                         {msg.usage.cached && (

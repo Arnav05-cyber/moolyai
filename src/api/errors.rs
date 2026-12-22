@@ -40,6 +40,14 @@ impl ApiError {
             message: msg.into(),
         }
     }
+
+    pub fn too_many_requests(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "budget_exceeded",
+            message: msg.into(),
+        }
+    }
 }
 
 impl From<anyhow::Error> for ApiError {

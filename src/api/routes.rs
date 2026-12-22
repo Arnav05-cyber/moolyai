@@ -16,6 +16,7 @@ use crate::actions::guard::WorkspaceGuard;
 use crate::actions::pdf_ops;
 use crate::actions::templates;
 use crate::actions::ActionService;
+use crate::cache::{evaluate_budget, BudgetExceeded};
 use crate::eval;
 use crate::extractors::{extract_from_bytes, SupportedFormat};
 use crate::repository::chunk_repository::RetrievedChunk;
@@ -160,7 +161,7 @@ pub async fn chat(
     let completion_model = state.gemini_provider.completion(&model_id).erase();
     let history = build_history(req.history);
 
-    let resp = state
+    let resp = match state
         .chat_service
         .answer_rag_only(
             message,
@@ -171,7 +172,14 @@ pub async fn chat(
             req.path_prefix.as_deref(),
             &model_id,
         )
-        .await?;
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) if e.downcast_ref::<BudgetExceeded>().is_some() => {
+            return Err(ApiError::too_many_requests(e.to_string()));
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     Ok(Json(ChatResponseDto {
         answer: resp.answer,
@@ -183,6 +191,7 @@ pub async fn chat(
         input_tokens: resp.input_tokens,
         output_tokens: resp.output_tokens,
         cached: resp.cached,
+        budget_warning: resp.budget_warning,
     }))
 }
 
@@ -249,6 +258,7 @@ pub async fn start_chat_job(
                             input_tokens: resp.input_tokens,
                             output_tokens: resp.output_tokens,
                             cached: resp.cached,
+                            budget_warning: resp.budget_warning,
                         },
                     )
                     .await;
@@ -564,6 +574,10 @@ pub async fn get_settings(
         rerank_enabled: settings.rerank_enabled,
         rrf_k: settings.rrf_k,
         max_chunks_per_doc: settings.max_chunks_per_doc,
+        daily_token_budget: settings.daily_token_budget,
+        monthly_cost_budget_usd: settings.monthly_cost_budget_usd,
+        budget_warn_ratio: settings.budget_warn_ratio,
+        budget_enforcement: settings.budget_enforcement.clone(),
         parser_version: state.parser_version,
         indexed_count: indexed,
         processing_count: processing,
@@ -607,6 +621,25 @@ pub async fn update_settings(
         }
         if let Some(max_per_doc) = req.max_chunks_per_doc {
             settings.max_chunks_per_doc = max_per_doc.clamp(1, 10);
+        }
+        if let Some(budget) = req.daily_token_budget {
+            settings.daily_token_budget = budget;
+        }
+        if let Some(monthly) = req.monthly_cost_budget_usd {
+            if monthly.is_finite() {
+                settings.monthly_cost_budget_usd = monthly.max(0.0);
+            }
+        }
+        if let Some(ratio) = req.budget_warn_ratio {
+            if ratio.is_finite() {
+                settings.budget_warn_ratio = ratio.clamp(0.1, 1.0);
+            }
+        }
+        if let Some(enforcement) = req.budget_enforcement {
+            let normalized = enforcement.trim().to_ascii_lowercase();
+            if normalized == "warn" || normalized == "block" {
+                settings.budget_enforcement = normalized;
+            }
         }
         state.rag_service.update_tuning(RetrievalTuning {
             query_expansion_enabled: settings.query_expansion_enabled,
@@ -690,6 +723,10 @@ pub async fn change_watched_folder(
             warn!(error = %e, "Failed to purge stale workspace documents");
             0
         });
+
+    // Always start a fresh cache epoch on workspace switch, even if no stale
+    // documents needed purging, so answers never leak across folders.
+    state.rag_service.cache().invalidate_retrieval();
 
     let preview_dir = new_dir.clone();
     let preview = tokio::task::spawn_blocking(move || runtime::preview_folder(&preview_dir))
@@ -1273,6 +1310,8 @@ pub async fn get_cache_stats(
 ) -> Result<Json<CacheStatsDto>, ApiError> {
     let stats = state.rag_service.cache().stats().await;
     Ok(Json(CacheStatsDto {
+        cache_backend: stats.cache_backend,
+        persisted_response_entries: stats.persisted_response_entries,
         query_entries: stats.query_entries,
         retrieval_entries: stats.retrieval_entries,
         response_entries: stats.response_entries,
@@ -1292,6 +1331,80 @@ pub async fn clear_cache(
 ) -> Result<Json<CacheStatsDto>, ApiError> {
     state.rag_service.cache().clear_all().await;
     get_cache_stats(State(state)).await
+}
+
+pub async fn get_usage_summary(
+    State(state): State<AppState>,
+) -> Result<Json<UsageSummaryDto>, ApiError> {
+    let settings = state.runtime.settings.read().await.clone();
+    let cache = state.rag_service.cache();
+    let summary = cache.usage_summary().await;
+    let today_tokens = summary
+        .today_input_tokens
+        .saturating_add(summary.today_output_tokens);
+    let budget = evaluate_budget(
+        settings.daily_token_budget,
+        settings.monthly_cost_budget_usd,
+        settings.budget_warn_ratio,
+        &settings.budget_enforcement,
+        today_tokens,
+        summary.month_cost_usd,
+    );
+    Ok(Json(UsageSummaryDto {
+        today_input_tokens: summary.today_input_tokens,
+        today_output_tokens: summary.today_output_tokens,
+        today_total_tokens: today_tokens,
+        today_requests: summary.today_requests,
+        month_cost_usd: summary.month_cost_usd,
+        month_requests: summary.month_requests,
+        total_requests: summary.total_requests,
+        cached_requests: summary.cached_requests,
+        cached_input_tokens_saved: summary.cached_input_tokens_saved,
+        cached_output_tokens_saved: summary.cached_output_tokens_saved,
+        daily_token_budget: settings.daily_token_budget,
+        monthly_cost_budget_usd: settings.monthly_cost_budget_usd,
+        budget_warn_ratio: settings.budget_warn_ratio,
+        budget_enforcement: settings.budget_enforcement,
+        budget_state: budget.state,
+        budget_blocked: budget.blocked,
+        budget_message: budget.message,
+        daily_remaining_tokens: budget.daily_remaining_tokens,
+        monthly_remaining_usd: budget.monthly_remaining_usd,
+        cache_backend: cache.cache_backend(),
+    }))
+}
+
+pub async fn list_usage_events(
+    State(state): State<AppState>,
+    Query(query): Query<UsageEventsQuery>,
+) -> Result<Json<Vec<UsageEventDto>>, ApiError> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let events = state.rag_service.cache().list_usage_events(limit).await;
+    Ok(Json(
+        events
+            .into_iter()
+            .map(|e| UsageEventDto {
+                id: e.id,
+                mode: e.mode,
+                model: e.model,
+                input_tokens: e.input_tokens,
+                output_tokens: e.output_tokens,
+                estimated_cost_usd: e.estimated_cost_usd,
+                cached: e.cached,
+                created_at: e.created_at,
+            })
+            .collect(),
+    ))
+}
+
+pub async fn reset_usage_counters(
+    State(state): State<AppState>,
+) -> Result<Json<ActionAckDto>, ApiError> {
+    state.rag_service.cache().reset_usage().await?;
+    Ok(Json(ActionAckDto {
+        status: "ok",
+        message: "Usage history and counters reset.".to_string(),
+    }))
 }
 
 pub async fn workspace_status(

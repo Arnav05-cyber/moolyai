@@ -12,6 +12,7 @@ export interface Message {
     outputTokens: number;
     cached: boolean;
   };
+  budgetWarning?: string | null;
   createdAt: number;
 }
 
