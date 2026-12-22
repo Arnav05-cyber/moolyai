@@ -1,0 +1,247 @@
+# Agent Work Log — Folio RAG Assistant
+
+This document records all work completed on the Folio project (Rust/Axum backend + React/Vite/Tauri frontend) during the hardening and near-term roadmap passes.
+
+---
+
+## Project Summary
+
+- **Backend:** Rust, Axum, SQLx/PostgreSQL with `pgvector`, Gemini embeddings/completions via `rig-core` / `rig-agent`, in-memory Moka caches, filesystem watcher, background scheduler.
+- **Frontend:** React 19, Vite 6, TypeScript, Tailwind 4, Tauri 2.
+- **Workspace model:** A single active watched folder; documents are indexed locally in PostgreSQL, retrieval is isolated to the active workspace, and file mutations are sandboxed with backups for undo.
+- **Default backend:** `http://127.0.0.1:3001`
+- **Default frontend dev server:** `http://127.0.0.1:5173`
+
+---
+
+## Phase 1 — RAG Hardening
+
+### Retrieval and data correctness
+
+- **Status filter:** Retrieval only considers documents with a completed/ready status, avoiding stale or failed documents leaking into answers.
+- **Final cosine cutoff:** Enforced a final similarity threshold after fusion/reranking so low-relevance chunks are not passed to the model.
+- **Path normalization:** Normalized workspace/document paths across ingestion, lookup, watcher events, and opening files in the UI.
+- **Per-section headings:** Chunk extraction preserves section labels and per-section headings for better grounding and citation display.
+- **DOCX ordering:** DOCX extraction preserves document order (paragraphs, headings, tables) so chunks and citations stay in the correct sequence.
+- **PDF labels:** PDF extraction retains page labels/page numbers for grounded citations and preview alignment.
+- **Chunking:** Chunker updated to carry heading/section metadata into chunks and search vectors.
+
+### Embeddings and caching
+
+- **Batched, dimension-aware embedding cache:** Persistent `embedding_cache` is keyed by `(content_hash, model_name, dimension)` and supports batched lookup/insert.
+- **Migration `20261220000000_rag_hardening.sql`:**
+  - Normalizes `chunks.embedding` and `embedding_cache.embedding` to `vector(1536)`.
+  - Rebuilds the HNSW cosine index `chunks_embedding_hnsw_idx`.
+  - Adds `dimension` to `embedding_cache` and changes its primary key to `(content_hash, model_name, dimension)`.
+  - Rebuilds `chunks.search_vector` using combined `english` stemming + language-agnostic `simple` tokenization, with a GIN index (`chunks_search_vector_gin_idx`).
+- **Embedder:** Batches embedding requests and respects configured dimensions; avoids reusing vectors of the wrong size.
+
+### Agent/tool and watcher fixes
+
+- **Global `SourceRegistry`:** Tool-driven knowledge base searches register retrieved sources so citations from tool results are tracked alongside preloaded RAG context.
+- **Citation filtering:** Only sources actually cited by the model with exact `[Source N]` markers are surfaced; mismatched tool-read labels (e.g. `[Source 1, Page 6]`) are not falsely attached.
+- **Watcher concurrency:** Filesystem watcher debouncing/concurrency hardened to avoid duplicate processing or races during bursts of changes.
+- **Size/timeout guards:** Added file size and processing/command timeout guards to protect ingestion and shell tools.
+- **Hygiene:**
+  - Removed dead `src/db/schema.rs` (schema lives in migrations).
+  - Registered `From<sqlx::Error> for ApiError`.
+  - Silenced unused `RagCache::clear_response_cache` warning.
+  - Clean `cargo check --all-targets`.
+
+---
+
+## Phase 2 — Six Near-Term Roadmap Features
+
+### 1. Retrieval Quality Loop
+
+- Added `RetrievalTuning` in `src/services/rag_service.rs`:
+  - Query expansion (`expand_query_keywords`): keyword-oriented variant fused with the main query.
+  - Reciprocal Rank Fusion (RRF) with configurable `rrf_k`.
+  - Lexical-overlap reranking toggle.
+  - Per-document chunk cap (`max_chunks_per_doc`) for result diversification.
+- Tuning persisted in `RuntimeSettings` and exposed in `SettingsResponse` / `UpdateSettingsRequest`.
+- Evaluation harness extended:
+  - `POST /api/eval/run` runs inline or dataset-file cases and persists results to `eval_runs`, returning metrics, cases, and tuning feedback tips.
+  - `GET /api/eval/history` lists persisted runs.
+  - `GET /api/eval/datasets` scans `eval/*.json` and reports case counts.
+  - Sample dataset at `eval/sample_dataset.json`.
+
+### 2. Broader Ingestion & OCR
+
+- Extended `SupportedFormat` with `Image`, `Eml`, `Msg`, `Audio`, `Video`; upload/MIME/runtime paths inherit support automatically.
+- New extractors:
+  - `src/extractors/image.rs`: Tesseract OCR when installed, metadata fallback otherwise, plus optional sidecar text.
+  - `src/extractors/eml.rs`: `.eml` header/MIME/quoted-printable parsing and `.msg` UTF-16/ASCII string recovery.
+  - `src/extractors/media.rs`: audio/video metadata fallback with sidecar transcript/note loading.
+- `src/extractors/xlsx.rs`: added formula and hyperlink extraction.
+- Sidecar transcript/note loading scoped to Image/Audio/Video files in `DocumentService`.
+- Workspace file serving MIME types expanded for images, audio, video, and email.
+- Frontend preview support for image/audio/video in `DocumentPanel`; library upload accept list and type filters updated.
+
+### 3. Citation UX
+
+- `SourceDto` now includes:
+  - `chunk_id`, `file_path`, `page_number` (in addition to existing source fields).
+- Chat markdown `[Source N]` citations are converted into clickable citation buttons.
+- Clicking a citation opens `DocumentPanel` with `CitationFocus` metadata:
+  - document id and workspace-relative path,
+  - chunk id/index, section label, heading, page number, excerpt.
+- `DocumentPanel`:
+  - switches to the chunks tab,
+  - shows a "Cited source" callout with page/section/heading/chunk and excerpt,
+  - highlights and scrolls to the cited chunk (`folio-chunk-<index>`).
+- `SourceChip`/`SourceRow` now pass full `SourceItem` objects when opening a source.
+
+### 4. Workspace-Aware Behavior
+
+- `DocumentService`:
+  - `purge_documents_outside` removes indexed documents outside the active watched folder.
+  - `count_documents_outside` counts stale documents.
+- Changing the watched folder purges stale documents and reports `purged_stale` in `WorkspaceFolderResponse`.
+- Backend startup also purges documents outside the active workspace.
+- New endpoints:
+  - `GET /api/workspace/status`
+  - `POST /api/workspace/cleanup`
+- Frontend Settings shows workspace counts and a "Clean stale documents" action.
+
+### 5. Response Caching & Cost Controls
+
+- New `src/cache.rs`:
+  - Query cache, retrieval cache, and response cache (Moka, in-memory; no Redis).
+  - Cache keys are dimension-aware and include `corpus_version`, model, query, history digest, filters, prompt version, and tuning signature.
+  - Tracks response hits/misses, hit rate, input/output tokens, saved tokens.
+- `ChatService`:
+  - Caches side-effect-free RAG/agent answers.
+  - Bypasses cache for requests that look mutating.
+  - Returns `input_tokens`, `output_tokens`, and `cached` usage metadata.
+- Config/settings:
+  - `response_cache_enabled` in runtime settings.
+  - Cache capacity/TTL configuration in `src/config.rs`.
+- Endpoints:
+  - `GET /api/cache/stats`
+  - `POST /api/cache/clear`
+- Frontend:
+  - Chat messages show token usage and a `cached` badge.
+  - Settings shows cache hit rate, entries, tokens used, tokens saved, and a clear-cache action.
+
+### 6. Smarter Agent Actions
+
+- **Batch patch:** `batch_patch` / `batch_patch_text_files` tool and `POST /api/actions/batch-patch`; multiple find/replace edits applied in one undoable backup operation.
+- **Templates:** `src/actions/templates.rs` with `meeting_notes`, `weekly_report`, `study_guide`, `project_plan`, `research_summary`.
+  - `GET /api/actions/templates`
+  - `POST /api/actions/templates/apply`
+- **Scheduled reports:** `src/scheduler.rs` background loop started in `--serve`, polling due schedules.
+  - Persisted in `report_schedules`.
+  - Endpoints: `GET/POST /api/schedules`, `PATCH/DELETE /api/schedules/{id}`, `POST /api/schedules/{id}/run`.
+  - Scheduler rebuilds its action service from the currently active workspace and auto-confirms (backups still recorded for undo).
+- **Session-grouped undo:** `BackupManifest.session_id`, `undo_session`, and `POST /api/actions/undo-session`; backups UI groups operations by chat session.
+- **Auto-confirmation:** `AutoConfirmationHandler` in `src/actions/confirm.rs` for background/non-interactive execution.
+- Tools registered in `ChatService`.
+- **Frontend:** Settings UI for templates, batch edits, scheduled reports CRUD/run-now, session undo, and backup history.
+
+---
+
+## Database Migrations
+
+- `migrations/20261220000000_rag_hardening.sql`
+  - Embedding dimension normalization to 1536.
+  - Dimension-aware embedding cache key.
+  - HNSW index and bilingual/search_vector GIN index.
+- `migrations/20261222000000_near_term_features.sql`
+  - `eval_runs` table (+ `created_at` index).
+  - `report_schedules` table (+ due index on `enabled, next_run_at`).
+
+---
+
+## API Surface Added/Updated
+
+### Evaluation
+- `POST /api/eval/run` — run dataset, persist result, return metrics/cases/feedback.
+- `GET /api/eval/history` — persisted eval runs.
+- `GET /api/eval/datasets` — available datasets in `eval/*.json`.
+
+### Cache / Cost
+- `GET /api/cache/stats`
+- `POST /api/cache/clear`
+
+### Workspace
+- `GET /api/workspace/status`
+- `POST /api/workspace/cleanup`
+- `POST /api/workspace/folder` — now purges stale docs and returns `purged_stale`.
+- `GET /api/workspace/file` — expanded MIME types.
+
+### Agent Actions / Automation
+- `GET /api/actions/templates`
+- `POST /api/actions/templates/apply`
+- `POST /api/actions/batch-patch`
+- `POST /api/actions/undo-session`
+- `GET/POST /api/schedules`
+- `PATCH/DELETE /api/schedules/{id}`
+- `POST /api/schedules/{id}/run`
+
+### Settings / Chat
+- `GET/PATCH /api/settings` — adds retrieval tuning and cache toggle fields.
+- `POST /api/chat` — response includes `input_tokens`, `output_tokens`, `cached`; sources include `chunk_id`, `file_path`, `page_number`.
+
+---
+
+## Frontend Changes
+
+- `frontend/src/api/types.ts`: synced all new DTOs (`SourceItem` citation fields, chat usage, settings fields, workspace purge status, eval runs/datasets/feedback, cache stats, workspace status/cleanup, action templates, batch patch, undo session, schedules, `CitationFocus`).
+- `frontend/src/api/client.ts`: added methods for all new endpoints.
+- `frontend/src/store/chats.ts`: message usage metadata (`inputTokens`, `outputTokens`, `cached`).
+- `frontend/src/views/ChatView.tsx`: clickable `[Source N]` citations, citation buttons, usage/cached display, full-source opening.
+- `frontend/src/components/SourceChip.tsx`: passes full source to open handler.
+- `frontend/src/components/DocumentPanel.tsx`: citation focus state, cited-source callout, chunk highlighting/scrolling, image/audio/video previews.
+- `frontend/src/App.tsx`: `OpenPanelState` carries citation focus; `openSourcePanel`; maps usage into stored messages.
+- `frontend/src/views/SettingsView.tsx`: retrieval tuning (top K, query expansion, rerank, RRF k, per-doc chunk cap), cache stats/clear, workspace status/cleanup, templates, batch edits, schedules, session undo, eval dataset selector + history + feedback.
+- `frontend/src/views/LibraryView.tsx`: upload accept formats and type filters for new formats.
+
+---
+
+## New / Key Backend Files
+
+- `src/cache.rs` — response/query/retrieval caches and usage stats.
+- `src/scheduler.rs` — background scheduled report runner.
+- `src/actions/templates.rs` — document templates.
+- `src/extractors/image.rs`, `eml.rs`, `media.rs` — new format extractors.
+- `migrations/20261220000000_rag_hardening.sql`
+- `migrations/20261222000000_near_term_features.sql`
+- Modified core files: `src/api/{dto,routes,mod,errors}.rs`, `src/services/{rag_service,chat_service,document_service}.rs`, `src/actions/{mod,backup,confirm}.rs`, `src/extractors/{mod,docx,pdf,xlsx}.rs`, `src/repository/*`, `src/processing/*`, `src/tools/*`, `src/watcher.rs`, `src/runtime.rs`, `src/config.rs`, `src/main.rs`, `src/eval.rs`.
+
+---
+
+## Verification
+
+- `cargo check --all-targets` — clean (one pre-existing PowerShell stderr quirk; no compiler errors/warnings after dead-code cleanup).
+- `cargo test` — **30 passed, 0 failed**.
+- `npm run build` in `frontend/` — succeeded (`tsc -b && vite build`; only Vite large-chunk advisory).
+- Runtime smoke test after launching:
+  - `GET /api/health` → `200 {"status":"ok","db":"connected",...}`
+  - `GET /api/settings`, `/api/cache/stats`, `/api/eval/history`, `/api/eval/datasets`, `/api/workspace/status`, `/api/actions/templates`, `/api/schedules` → all `200`.
+  - Frontend `GET http://127.0.0.1:5173/` → `200`.
+
+## Running Locally
+
+1. Ensure `.env` contains `DATABASE_URL` and `GEMINI_API_KEY`.
+2. Backend:
+   ```powershell
+   cargo run -- --serve
+   ```
+3. Frontend:
+   ```powershell
+   cd frontend
+   npm run dev
+   ```
+4. Open `http://127.0.0.1:5173/`.
+
+## Git
+
+Committed and pushed to `main`:
+
+- `6316919` — `feat: harden RAG pipeline and add near-term retrieval, ingestion, citation, workspace, caching, and agent action features`
+- Remote: `https://github.com/Arnav05-cyber/moolyai.git`
+
+## Deferred
+
+Medium-term roadmap items were intentionally not implemented in this pass; they are left for a future planning/discussion cycle.
