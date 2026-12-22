@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -11,7 +12,7 @@ use uuid::Uuid;
 
 use crate::cache::RagCache;
 use crate::config::AppConfig;
-use crate::extractors::{extract_from_bytes, SupportedFormat};
+use crate::extractors::{extract_from_bytes, ContentBlock, DocumentSection, SupportedFormat};
 use crate::models::chunk::Chunk;
 use crate::models::document::Document;
 use crate::processing::chunker::chunk_document;
@@ -56,6 +57,8 @@ pub struct DocumentService {
     chunk_size: usize,
     chunk_overlap: usize,
     parser_version: i32,
+    max_file_size_bytes: u64,
+    extraction_timeout: Duration,
 }
 
 impl DocumentService {
@@ -82,7 +85,39 @@ impl DocumentService {
             chunk_size: config.chunk_size,
             chunk_overlap: config.chunk_overlap,
             parser_version: config.parser_version,
+            max_file_size_bytes: config.max_file_size_bytes,
+            extraction_timeout: config.extraction_timeout,
         }
+    }
+
+    fn embedding_cache_key(&self) -> (&str, i32) {
+        (
+            self.embedder_settings.model_name.as_str(),
+            self.embedder_settings.expected_dim as i32,
+        )
+    }
+
+    /// Mark the document as failed (which also removes any stale chunks) and
+    /// invalidate the retrieval cache so nothing stale is served.
+    async fn record_failure(
+        &self,
+        file_name: &str,
+        file_path: &str,
+        file_type: Option<&str>,
+        message: &str,
+    ) {
+        if let Err(e) = document_repository::mark_document_failed(
+            &self.pool,
+            file_name,
+            file_path,
+            file_type,
+            message,
+        )
+        .await
+        {
+            warn!(file = %file_name, error = %e, "Failed to mark document as failed");
+        }
+        self.cache.invalidate_retrieval();
     }
 
     pub async fn ingest_document(&self, path: &Path) -> Result<IngestOutcome> {
@@ -92,18 +127,32 @@ impl DocumentService {
         let file_path = normalize_path_str(path);
         let _guard = self.path_locks.lock_path(&file_path).await;
 
-        // 1. Read file once and compute its SHA-256 hash.
-        let file_bytes = tokio::fs::read(path).await?;
-        let mut hasher = Sha256::new();
-        hasher.update(&file_bytes);
-        let file_hash = format!("{:x}", hasher.finalize());
-
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| anyhow::anyhow!("Invalid file name: {:?}", path))?
             .to_string();
         let file_type = format.as_str().to_string();
+
+        // 0. Reject oversized files before reading them into memory.
+        let file_size = tokio::fs::metadata(path).await?.len();
+        if file_size > self.max_file_size_bytes {
+            let msg = format!(
+                "File '{}' is {:.1} MB, exceeding the {} MB indexing limit",
+                file_name,
+                file_size as f64 / (1024.0 * 1024.0),
+                self.max_file_size_bytes / (1024 * 1024)
+            );
+            self.record_failure(&file_name, &file_path, Some(&file_type), &msg)
+                .await;
+            anyhow::bail!("{}", msg);
+        }
+
+        // 1. Read file once and compute its SHA-256 hash.
+        let file_bytes = tokio::fs::read(path).await?;
+        let mut hasher = Sha256::new();
+        hasher.update(&file_bytes);
+        let file_hash = format!("{:x}", hasher.finalize());
 
         // 2. Skip unchanged documents ONLY when both content hash, parser_version, and indexed status match.
         let existing_at_path =
@@ -162,14 +211,40 @@ impl DocumentService {
         )
         .await;
 
-        // 4. Extract, normalize, and chunk off the async runtime thread pool.
+        // 4. Extract, normalize, and chunk off the async runtime thread pool with a
+        //    hard timeout so a pathological document cannot hang ingestion forever.
         let chunk_size = self.chunk_size;
         let chunk_overlap = self.chunk_overlap;
-        let extraction_result = tokio::task::spawn_blocking(move || -> Result<_> {
-            let extracted = extract_from_bytes(format, &file_bytes)?;
-            let page_count = if matches!(
+        let sidecar_text = if matches!(
+            format,
+            SupportedFormat::Image | SupportedFormat::Audio | SupportedFormat::Video
+        ) {
+            load_sidecar_text(path)
+        } else {
+            None
+        };
+        let extraction_future = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut extracted = extract_from_bytes(format, &file_bytes)?;
+            if let Some(sidecar) = sidecar_text {
+                if !sidecar.trim().is_empty() {
+                    extracted.sections.push(DocumentSection::new(
+                        Some("Sidecar Transcript / Notes".to_string()),
+                        None,
+                        vec![ContentBlock::Paragraph(sidecar)],
+                    ));
+                }
+            }
+            let page_count = if format == SupportedFormat::Pdf {
+                // Prefer the authoritative PDF page count (the text extractor may fall
+                // back to a single combined blob, which under-reports section count).
+                lopdf::Document::load_mem(&file_bytes)
+                    .ok()
+                    .map(|doc| doc.get_pages().len() as i32)
+                    .filter(|count| *count > 0)
+                    .or_else(|| Some(extracted.sections.len() as i32))
+            } else if matches!(
                 format,
-                SupportedFormat::Pdf | SupportedFormat::Pptx | SupportedFormat::Xlsx
+                SupportedFormat::Pptx | SupportedFormat::Xlsx
             ) {
                 Some(extracted.sections.len() as i32)
             } else {
@@ -181,47 +256,43 @@ impl DocumentService {
             }
             let chunks = chunk_document(&normalized, chunk_size, chunk_overlap);
             Ok((chunks, page_count))
-        })
-        .await;
+        });
+        let extraction_result = match tokio::time::timeout(self.extraction_timeout, extraction_future)
+            .await
+        {
+            Ok(joined) => joined,
+            Err(_) => {
+                let msg = format!(
+                    "Extraction for '{}' timed out after {}s",
+                    file_name,
+                    self.extraction_timeout.as_secs()
+                );
+                self.record_failure(&file_name, &file_path, Some(&file_type), &msg)
+                    .await;
+                anyhow::bail!("{}", msg);
+            }
+        };
 
         let (processed_chunks, page_count) = match extraction_result {
             Ok(Ok(res)) => res,
             Ok(Err(e)) => {
                 let msg = e.to_string();
-                let _ = document_repository::mark_document_failed(
-                    &self.pool,
-                    &file_name,
-                    &file_path,
-                    Some(&file_type),
-                    &msg,
-                )
-                .await;
+                self.record_failure(&file_name, &file_path, Some(&file_type), &msg)
+                    .await;
                 return Err(e);
             }
             Err(join_err) => {
                 let msg = format!("Extraction task panicked: {}", join_err);
-                let _ = document_repository::mark_document_failed(
-                    &self.pool,
-                    &file_name,
-                    &file_path,
-                    Some(&file_type),
-                    &msg,
-                )
-                .await;
+                self.record_failure(&file_name, &file_path, Some(&file_type), &msg)
+                    .await;
                 anyhow::bail!("{}", msg);
             }
         };
 
         if processed_chunks.is_empty() {
             let msg = format!("Document produced zero chunks: {}", file_name);
-            let _ = document_repository::mark_document_failed(
-                &self.pool,
-                &file_name,
-                &file_path,
-                Some(&file_type),
-                &msg,
-            )
-            .await;
+            self.record_failure(&file_name, &file_path, Some(&file_type), &msg)
+                .await;
             anyhow::bail!("{}", msg);
         }
 
@@ -238,14 +309,8 @@ impl DocumentService {
             Ok(res) => res,
             Err(e) => {
                 let msg = e.to_string();
-                let _ = document_repository::mark_document_failed(
-                    &self.pool,
-                    &file_name,
-                    &file_path,
-                    Some(&file_type),
-                    &msg,
-                )
-                .await;
+                self.record_failure(&file_name, &file_path, Some(&file_type), &msg)
+                    .await;
                 return Err(e);
             }
         };
@@ -257,14 +322,8 @@ impl DocumentService {
                 hashed_embeddings.len(),
                 processed_chunks.len()
             );
-            let _ = document_repository::mark_document_failed(
-                &self.pool,
-                &file_name,
-                &file_path,
-                Some(&file_type),
-                &msg,
-            )
-            .await;
+            self.record_failure(&file_name, &file_path, Some(&file_type), &msg)
+                .await;
             anyhow::bail!("{}", msg);
         }
 
@@ -351,7 +410,14 @@ impl DocumentService {
     pub async fn delete_document_by_path(&self, path: &Path) -> Result<u64> {
         let normalized = normalize_path_str(path);
         let _guard = self.path_locks.lock_path(&normalized).await;
-        let deleted = document_repository::delete_document_by_path(&normalized, &self.pool).await?;
+        let (model_name, dimension) = self.embedding_cache_key();
+        let deleted = document_repository::delete_document_by_path(
+            &normalized,
+            model_name,
+            dimension,
+            &self.pool,
+        )
+        .await?;
         if deleted > 0 {
             self.cache.invalidate_retrieval();
             info!(path = %normalized, "Removed document from database");
@@ -362,8 +428,14 @@ impl DocumentService {
     /// Remove all indexed documents inside a deleted or renamed directory.
     pub async fn delete_documents_under_dir(&self, dir_path: &Path) -> Result<u64> {
         let normalized = normalize_path_str(dir_path);
-        let deleted =
-            document_repository::delete_documents_by_path_prefix(&normalized, &self.pool).await?;
+        let (model_name, dimension) = self.embedding_cache_key();
+        let deleted = document_repository::delete_documents_by_path_prefix(
+            &normalized,
+            model_name,
+            dimension,
+            &self.pool,
+        )
+        .await?;
         if deleted > 0 {
             self.cache.invalidate_retrieval();
             info!(dir = %normalized, deleted, "Removed documents under deleted/moved folder");
@@ -400,8 +472,14 @@ impl DocumentService {
             if missing_on_disk || is_unnormalized {
                 let _guard = self.path_locks.lock_path(&norm_db_path).await;
                 if is_unnormalized || !Path::new(&norm_db_path).exists() {
-                    let count =
-                        document_repository::delete_document_by_id(&doc.id, &self.pool).await?;
+                    let (model_name, dimension) = self.embedding_cache_key();
+                    let count = document_repository::delete_document_by_id(
+                        &doc.id,
+                        model_name,
+                        dimension,
+                        &self.pool,
+                    )
+                    .await?;
                     if count > 0 {
                         removed += 1;
                         warn!(
@@ -420,6 +498,59 @@ impl DocumentService {
         }
 
         Ok(removed)
+    }
+
+    /// Delete indexed documents whose source path lies outside `active_root`,
+    /// isolating retrieval to the currently watched workspace.
+    pub async fn purge_documents_outside(&self, active_root: &Path) -> Result<u64> {
+        let root_prefix = format!(
+            "{}/",
+            normalize_path_str(active_root).trim_end_matches('/')
+        );
+        let (model_name, dimension) = self.embedding_cache_key();
+        let all_docs = document_repository::get_all_documents(&self.pool).await?;
+        let mut removed = 0u64;
+        for doc in all_docs {
+            let norm = normalize_path_str(Path::new(&doc.file_path));
+            if norm.starts_with(&root_prefix) {
+                continue;
+            }
+            let count = document_repository::delete_document_by_id(
+                &doc.id,
+                model_name,
+                dimension,
+                &self.pool,
+            )
+            .await?;
+            if count > 0 {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.cache.invalidate_retrieval();
+            info!(removed, root = %root_prefix, "Purged documents outside active workspace");
+        }
+        Ok(removed)
+    }
+
+    /// Count indexed documents that are outside the active workspace.
+    pub async fn count_documents_outside(&self, active_root: &Path) -> Result<(u64, u64)> {
+        let root_prefix = format!(
+            "{}/",
+            normalize_path_str(active_root).trim_end_matches('/')
+        );
+        let all_docs = document_repository::get_all_documents(&self.pool).await?;
+        let mut inside = 0u64;
+        let mut outside = 0u64;
+        for doc in all_docs {
+            let norm = normalize_path_str(Path::new(&doc.file_path));
+            if norm.starts_with(&root_prefix) {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        Ok((inside, outside))
     }
 
     pub async fn clear_index(&self) -> Result<u64> {
@@ -445,8 +576,14 @@ impl DocumentService {
     pub async fn delete_document_by_id(&self, id: &Uuid) -> Result<Option<(Document, u64)>> {
         let doc = document_repository::get_document_by_id(id, &self.pool).await?;
         if let Some(ref d) = doc {
-            let (_, pruned_cache) =
-                document_repository::delete_document_deep_by_id(&d.id, &self.pool).await?;
+            let (model_name, dimension) = self.embedding_cache_key();
+            let (_, pruned_cache) = document_repository::delete_document_deep_by_id(
+                &d.id,
+                model_name,
+                dimension,
+                &self.pool,
+            )
+            .await?;
             self.cache.invalidate_retrieval();
             info!(
                 file = %d.file_name,
@@ -473,6 +610,31 @@ impl DocumentService {
     ) -> Result<Vec<crate::models::chunk::Chunk>> {
         Ok(chunk_repository::get_chunks_by_document_id(id, &self.pool).await?)
     }
+}
+
+fn load_sidecar_text(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    let candidates = [
+        format!("{}.txt", stem),
+        format!("{}.transcript.txt", stem),
+        format!("{}.srt", stem),
+        format!("{}.vtt", stem),
+        format!("{}.md", stem),
+    ];
+    for name in candidates {
+        let candidate = parent.join(name);
+        if candidate.is_file() && candidate != path {
+            if let Ok(meta) = std::fs::metadata(&candidate) {
+                if meta.len() <= 4 * 1024 * 1024 {
+                    if let Ok(text) = std::fs::read_to_string(&candidate) {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Normalize a path into lowercase forward-slash form, stripping Windows `\\?\` prefixes.

@@ -1,6 +1,17 @@
 import type {
   ActionAck,
+  ActionTemplate,
+  ApplyTemplateRequest,
   BackupItem,
+  BatchPatchEdit,
+  CacheStats,
+  CleanupResponse,
+  CreateScheduleRequest,
+  EvalDataset,
+  EvalRun,
+  ReportSchedule,
+  UndoSessionResponse,
+  WorkspaceStatus,
   ChatJobResponse,
   ChatJobStart,
   ChatRequest,
@@ -166,6 +177,68 @@ export const api = {
     request<EvalSummary>("/api/eval/run", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  listEvalHistory: () => request<EvalRun[]>("/api/eval/history"),
+
+  listEvalDatasets: () => request<EvalDataset[]>("/api/eval/datasets"),
+
+  getCacheStats: () => request<CacheStats>("/api/cache/stats"),
+
+  clearCache: () =>
+    request<CacheStats>("/api/cache/clear", {
+      method: "POST",
+    }),
+
+  getWorkspaceStatus: () => request<WorkspaceStatus>("/api/workspace/status"),
+
+  cleanupWorkspace: () =>
+    request<CleanupResponse>("/api/workspace/cleanup", {
+      method: "POST",
+    }),
+
+  listActionTemplates: () => request<ActionTemplate[]>("/api/actions/templates"),
+
+  applyActionTemplate: (payload: ApplyTemplateRequest) =>
+    request<ActionAck>("/api/actions/templates/apply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  applyBatchPatch: (edits: BatchPatchEdit[]) =>
+    request<ActionAck>("/api/actions/batch-patch", {
+      method: "POST",
+      body: JSON.stringify({ edits }),
+    }),
+
+  undoSessionActions: (sessionId: string) =>
+    request<UndoSessionResponse>("/api/actions/undo-session", {
+      method: "POST",
+      body: JSON.stringify({ session_id: sessionId }),
+    }),
+
+  listSchedules: () => request<ReportSchedule[]>("/api/schedules"),
+
+  createSchedule: (payload: CreateScheduleRequest) =>
+    request<ReportSchedule>("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateSchedule: (id: string, enabled: boolean) =>
+    request<ReportSchedule>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  deleteSchedule: (id: string) =>
+    request<ActionAck>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  runScheduleNow: (id: string) =>
+    request<ActionAck>(`/api/schedules/${encodeURIComponent(id)}/run`, {
+      method: "POST",
     }),
 
   openWatchedFolder: () =>

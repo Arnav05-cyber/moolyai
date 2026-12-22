@@ -71,6 +71,7 @@ pub async fn embed_texts_cached(
     let mut cached: HashMap<String, Vec<f32>> = match embedding_cache_repository::get_cached_embeddings(
         pool,
         &settings.model_name,
+        settings.expected_dim as i32,
         &unique_hashes,
     )
     .await
@@ -81,6 +82,17 @@ pub async fn embed_texts_cached(
             HashMap::new()
         }
     };
+
+    // Never trust cached vectors without validating their dimension.
+    let before_retain = cached.len();
+    cached.retain(|_, vec| vec.len() == settings.expected_dim);
+    if cached.len() != before_retain {
+        warn!(
+            discarded = before_retain - cached.len(),
+            expected_dim = settings.expected_dim,
+            "Discarded cached embeddings with mismatched dimension"
+        );
+    }
 
     // Collect unique cache misses preserving deterministic order.
     let mut misses: Vec<(String, String)> = Vec::new();
@@ -113,6 +125,7 @@ pub async fn embed_texts_cached(
         if let Err(e) = embedding_cache_repository::upsert_cached_embeddings(
             pool,
             &settings.model_name,
+            settings.expected_dim as i32,
             &new_entries,
         )
         .await

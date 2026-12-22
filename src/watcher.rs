@@ -1,8 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use notify_debouncer_full::{
     new_debouncer,
     notify::{
@@ -11,11 +12,16 @@ use notify_debouncer_full::{
     },
     DebounceEventResult,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, error, info, warn};
 
 use crate::extractors::SupportedFormat;
 use crate::services::document_service::{DocumentService, IngestOutcome};
+
+/// Maximum number of debounced filesystem jobs processed concurrently.
+const WATCHER_MAX_CONCURRENT_JOBS: usize = 4;
+/// Files within a newly discovered/renamed directory processed concurrently.
+const DIRECTORY_INGEST_CONCURRENCY: usize = 4;
 
 /// Handle keeping a filesystem watcher alive. Dropping it stops the background task cleanly.
 pub struct WatcherHandle {
@@ -26,6 +32,20 @@ impl Drop for WatcherHandle {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Spawn a bounded background job so slow extraction/embedding never blocks the
+/// watcher's debounced event loop.
+fn spawn_watcher_job<F>(semaphore: Arc<Semaphore>, job: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let Ok(_permit) = semaphore.acquire_owned().await else {
+            return;
+        };
+        job.await;
+    });
 }
 
 pub fn start_watcher(
@@ -43,6 +63,7 @@ pub fn start_watcher(
     let task = tokio::spawn(async move {
         // Keep the debouncer alive for the lifetime of this task.
         let _debouncer = debouncer;
+        let job_semaphore = Arc::new(Semaphore::new(WATCHER_MAX_CONCURRENT_JOBS));
 
         while let Some(result) = rx.recv().await {
             let events = match result {
@@ -68,51 +89,68 @@ pub fn start_watcher(
                             continue;
                         }
                         for path in event.paths {
+                            let service = document_service.clone();
                             if path.is_dir() {
-                                ingest_directory_tree(&path, &document_service).await;
+                                spawn_watcher_job(job_semaphore.clone(), async move {
+                                    ingest_directory_tree(&path, &service).await;
+                                });
                             } else {
-                                handle_document_change(&path, &document_service).await;
+                                spawn_watcher_job(job_semaphore.clone(), async move {
+                                    handle_document_change(&path, &service).await;
+                                });
                             }
                         }
                     }
 
                     // Deleted or renamed-away file or folder
                     EventKind::Remove(remove_kind) => {
+                        let is_folder = matches!(remove_kind, RemoveKind::Folder);
                         for path in event.paths {
-                            if matches!(remove_kind, RemoveKind::Folder) {
-                                handle_folder_removal(&path, &document_service).await;
-                            } else {
-                                handle_path_removal(&path, &document_service).await;
-                            }
+                            let service = document_service.clone();
+                            spawn_watcher_job(job_semaphore.clone(), async move {
+                                if is_folder {
+                                    handle_folder_removal(&path, &service).await;
+                                } else {
+                                    handle_path_removal(&path, &service).await;
+                                }
+                            });
                         }
                     }
 
                     EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
                         for path in event.paths {
-                            handle_path_removal(&path, &document_service).await;
+                            let service = document_service.clone();
+                            spawn_watcher_job(job_semaphore.clone(), async move {
+                                handle_path_removal(&path, &service).await;
+                            });
                         }
                     }
 
                     // Atomic save or rename containing both old and new paths
-                    // (e.g. notes.tmp -> notes.docx, or renaming a subfolder)
+                    // (e.g. notes.tmp -> notes.docx, or renaming a subfolder).
+                    // Kept in one sequential job so move detection can reuse embeddings.
                     EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
                         if event.paths.len() >= 2 {
-                            let old_path = &event.paths[0];
-                            let new_path = &event.paths[1];
+                            let old_path = event.paths[0].clone();
+                            let new_path = event.paths[1].clone();
+                            let service = document_service.clone();
+                            let auto_index = auto_index_enabled.load(Ordering::Acquire);
 
-                            if auto_index_enabled.load(Ordering::Acquire) {
-                                if new_path.is_dir() {
-                                    ingest_directory_tree(new_path, &document_service).await;
-                                    handle_folder_removal(old_path, &document_service).await;
-                                } else {
-                                    if SupportedFormat::is_supported_path(new_path) {
-                                        handle_document_change(new_path, &document_service).await;
+                            spawn_watcher_job(job_semaphore.clone(), async move {
+                                if auto_index {
+                                    if new_path.is_dir() {
+                                        ingest_directory_tree(&new_path, &service).await;
+                                        handle_folder_removal(&old_path, &service).await;
+                                    } else {
+                                        if SupportedFormat::is_supported_path(&new_path) {
+                                            handle_document_change(&new_path, &service).await;
+                                        }
+                                        handle_path_removal(&old_path, &service).await;
                                     }
-                                    handle_path_removal(old_path, &document_service).await;
+                                } else {
+                                    handle_path_removal(&old_path, &service).await;
                                 }
-                            } else {
-                                handle_path_removal(old_path, &document_service).await;
-                            }
+                            });
                         }
                     }
 
@@ -126,8 +164,23 @@ pub fn start_watcher(
 }
 
 /// Recursively ingest supported files inside a newly added/renamed directory.
+/// Files are processed with bounded concurrency so large folders finish quickly.
 async fn ingest_directory_tree(dir: &Path, document_service: &DocumentService) {
+    let files = collect_supported_files(dir).await;
+    futures_util::stream::iter(files)
+        .for_each_concurrent(DIRECTORY_INGEST_CONCURRENCY, |path| {
+            let service = document_service.clone();
+            async move {
+                handle_document_change(&path, &service).await;
+            }
+        })
+        .await;
+}
+
+async fn collect_supported_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
+
     while let Some(current) = stack.pop() {
         let mut entries = match tokio::fs::read_dir(&current).await {
             Ok(entries) => entries,
@@ -142,10 +195,12 @@ async fn ingest_directory_tree(dir: &Path, document_service: &DocumentService) {
             if path.is_dir() {
                 stack.push(path);
             } else if SupportedFormat::is_supported_path(&path) {
-                handle_document_change(&path, document_service).await;
+                files.push(path);
             }
         }
     }
+
+    files
 }
 
 /// Wait until the file's size and modification time stop changing.

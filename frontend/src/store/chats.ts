@@ -7,6 +7,11 @@ export interface Message {
   sources?: SourceItem[];
   touchedPaths?: string[];
   effectiveQuery?: string | null;
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cached: boolean;
+  };
   createdAt: number;
 }
 

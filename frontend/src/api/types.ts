@@ -12,7 +12,10 @@ export interface ChatHistoryMessage {
 
 export interface SourceItem {
   document_id: string;
+  chunk_id: string;
   file_name: string;
+  /** Workspace-relative path for opening the source in DocumentPanel. */
+  file_path: string;
   file_type: string | null;
   chunk_index: number;
   section_label: string | null;
@@ -20,6 +23,7 @@ export interface SourceItem {
   content: string;
   similarity: number | null;
   rrf_score: number;
+  page_number: number | null;
 }
 
 export interface ChatRequest {
@@ -38,6 +42,9 @@ export interface ChatResponse {
   model: string;
   sources: SourceItem[];
   touched_paths: string[];
+  input_tokens: number;
+  output_tokens: number;
+  cached: boolean;
 }
 
 export interface PendingApproval {
@@ -68,6 +75,7 @@ export interface BackupItem {
   timestamp: string;
   tool: string;
   summary: string;
+  session_id?: string | null;
 }
 
 export interface UndoResponse {
@@ -136,6 +144,11 @@ export interface SettingsResponse {
   embedding_model: string;
   retrieval_top_k: number;
   auto_index: boolean;
+  response_cache_enabled: boolean;
+  query_expansion_enabled: boolean;
+  rerank_enabled: boolean;
+  rrf_k: number;
+  max_chunks_per_doc: number;
   parser_version: number;
   indexed_count: number;
   processing_count: number;
@@ -146,6 +159,11 @@ export interface UpdateSettingsRequest {
   completion_model?: string;
   retrieval_top_k?: number;
   auto_index?: boolean;
+  response_cache_enabled?: boolean;
+  query_expansion_enabled?: boolean;
+  rerank_enabled?: boolean;
+  rrf_k?: number;
+  max_chunks_per_doc?: number;
 }
 
 export interface FolderPreview {
@@ -162,6 +180,7 @@ export interface WorkspaceFolderResponse {
   status: string;
   auto_index: boolean;
   preview: FolderPreview;
+  purged_stale: number;
 }
 
 export interface WorkspaceFileEntry {
@@ -197,6 +216,9 @@ export interface EvalCaseResult {
 }
 
 export interface EvalSummary {
+  id: string | null;
+  dataset_name: string | null;
+  created_at: string | null;
   total_cases: number;
   k: number;
   hit_rate: number;
@@ -204,6 +226,26 @@ export interface EvalSummary {
   mrr: number;
   mean_ndcg: number;
   cases: EvalCaseResult[];
+  feedback: string[];
+}
+
+export interface EvalRun {
+  id: string;
+  dataset_name: string;
+  k: number;
+  total_cases: number;
+  hit_rate: number;
+  mean_recall: number;
+  mrr: number;
+  mean_ndcg: number;
+  created_at: string;
+  config: Record<string, unknown>;
+}
+
+export interface EvalDataset {
+  name: string;
+  path: string;
+  case_count: number;
 }
 
 export interface ClearIndexResponse {
@@ -213,4 +255,93 @@ export interface ClearIndexResponse {
 export interface ActionAck {
   status: string;
   message: string;
+}
+
+
+export interface CacheStats {
+  query_entries: number;
+  retrieval_entries: number;
+  response_entries: number;
+  response_hits: number;
+  response_misses: number;
+  response_hit_rate: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  saved_input_tokens: number;
+  saved_output_tokens: number;
+  corpus_version: number;
+}
+
+export interface WorkspaceStatus {
+  watched_folder: string;
+  auto_index: boolean;
+  indexed_in_workspace: number;
+  stale_outside_workspace: number;
+}
+
+export interface CleanupResponse {
+  purged: number;
+  message: string;
+}
+
+export interface ActionTemplate {
+  id: string;
+  name: string;
+  description: string;
+  default_extension: string;
+  placeholders: string[];
+}
+
+export interface ApplyTemplateRequest {
+  template_id: string;
+  path: string;
+  title: string;
+  date?: string;
+  attendees?: string;
+  context?: string;
+}
+
+export interface BatchPatchEdit {
+  path: string;
+  find: string;
+  replace: string;
+  replace_all?: boolean;
+}
+
+export interface UndoSessionResponse {
+  status: "undone" | "empty";
+  undone_count: number;
+  summaries: string[];
+}
+
+export interface ReportSchedule {
+  id: string;
+  name: string;
+  prompt: string;
+  interval_minutes: number;
+  output_path: string;
+  enabled: boolean;
+  last_run_at: string | null;
+  next_run_at: string;
+  last_status: string | null;
+  last_output_path: string | null;
+  created_at: string;
+}
+
+export interface CreateScheduleRequest {
+  name: string;
+  prompt: string;
+  interval_minutes: number;
+  output_path: string;
+  enabled?: boolean;
+}
+
+
+export interface CitationFocus {
+  chunkId?: string | null;
+  chunkIndex?: number | null;
+  sectionLabel?: string | null;
+  heading?: string | null;
+  pageNumber?: number | null;
+  excerpt?: string | null;
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api/client";
-import type { PendingApproval, SettingsResponse } from "./api/types";
+import type { CitationFocus, PendingApproval, SettingsResponse, SourceItem } from "./api/types";
 import { DocumentPanel } from "./components/DocumentPanel";
 import { Sidebar, type AppView } from "./components/Sidebar";
 import {
@@ -23,6 +23,7 @@ import { SettingsView } from "./views/SettingsView";
 interface OpenPanelState {
   path: string;
   documentId?: string | null;
+  citation?: CitationFocus | null;
 }
 
 export function App() {
@@ -99,7 +100,23 @@ export function App() {
   const activeThread = threads.find((t) => t.id === activeThreadId) ?? null;
 
   const openDocumentPanel = useCallback((path: string, documentId?: string | null) => {
-    setPanelDoc({ path, documentId: documentId ?? null });
+    setPanelDoc({ path, documentId: documentId ?? null, citation: null });
+    setPanelRevision((r) => r + 1);
+  }, []);
+
+  const openSourcePanel = useCallback((source: SourceItem) => {
+    setPanelDoc({
+      path: source.file_path || source.file_name,
+      documentId: source.document_id,
+      citation: {
+        chunkId: source.chunk_id,
+        chunkIndex: source.chunk_index,
+        sectionLabel: source.section_label,
+        heading: source.heading,
+        pageNumber: source.page_number,
+        excerpt: source.content,
+      },
+    });
     setPanelRevision((r) => r + 1);
   }, []);
 
@@ -205,6 +222,11 @@ export function App() {
             sources: resp.sources,
             touchedPaths: resp.touched_paths,
             effectiveQuery: resp.effective_query,
+            usage: {
+              inputTokens: resp.input_tokens,
+              outputTokens: resp.output_tokens,
+              cached: resp.cached,
+            },
             createdAt: Date.now(),
           };
 
@@ -302,6 +324,7 @@ export function App() {
             onSend={(m) => void handleSend(m)}
             onDecideApproval={handleDecideApproval}
             onOpenDocument={openDocumentPanel}
+            onOpenSource={openSourcePanel}
           />
         )}
         {activeView === "library" && (
@@ -331,6 +354,7 @@ export function App() {
           filePath={panelDoc.path}
           documentId={panelDoc.documentId}
           revision={panelRevision}
+          citation={panelDoc.citation ?? null}
           pendingApproval={panelApprovalMatches}
           onDecideApproval={handleDecideApproval}
           onSaved={() => setPanelRevision((r) => r + 1)}

@@ -29,6 +29,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_rrf_k() -> f64 {
+    60.0
+}
+
+fn default_max_chunks_per_doc() -> usize {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSettings {
     pub watched_folder: PathBuf,
@@ -38,6 +46,19 @@ pub struct RuntimeSettings {
     /// When false (e.g., user chose "Browse & edit only" for Downloads), zero automatic embedding occurs.
     #[serde(default = "default_true")]
     pub auto_index: bool,
+    /// Cache side-effect-free assistant responses in memory.
+    #[serde(default = "default_true")]
+    pub response_cache_enabled: bool,
+    /// Expand queries with keyword variants and fuse results via RRF.
+    #[serde(default = "default_true")]
+    pub query_expansion_enabled: bool,
+    /// Apply a lightweight lexical-overlap reranker after RRF fusion.
+    #[serde(default = "default_true")]
+    pub rerank_enabled: bool,
+    #[serde(default = "default_rrf_k")]
+    pub rrf_k: f64,
+    #[serde(default = "default_max_chunks_per_doc")]
+    pub max_chunks_per_doc: usize,
 }
 
 impl RuntimeSettings {
@@ -53,6 +74,8 @@ impl RuntimeSettings {
                 if parsed.completion_model.trim().is_empty() {
                     parsed.completion_model = default_model;
                 }
+                parsed.rrf_k = if parsed.rrf_k.is_finite() { parsed.rrf_k.clamp(1.0, 1000.0) } else { 60.0 };
+                parsed.max_chunks_per_doc = parsed.max_chunks_per_doc.clamp(1, 10);
                 return parsed;
             }
         }
@@ -62,6 +85,11 @@ impl RuntimeSettings {
             completion_model: default_model,
             retrieval_top_k: default_top_k.clamp(1, 15),
             auto_index: true,
+            response_cache_enabled: true,
+            query_expansion_enabled: true,
+            rerank_enabled: true,
+            rrf_k: 60.0,
+            max_chunks_per_doc: 2,
         }
     }
 

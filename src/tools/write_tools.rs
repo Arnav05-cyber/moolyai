@@ -651,3 +651,121 @@ impl Tool for RunCommandTool {
         }
     }
 }
+
+
+// ---------- batch_patch_text_files ----------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BatchEditArg {
+    /// Target file path relative to workspace root.
+    pub path: String,
+    /// Exact literal text to find.
+    pub find: String,
+    /// Replacement text.
+    pub replace: String,
+    /// Replace every occurrence when true (default first only).
+    pub replace_all: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BatchPatchArgs {
+    /// List of search-and-replace edits across one or more workspace files.
+    pub edits: Vec<BatchEditArg>,
+}
+
+pub struct BatchPatchTextFilesTool {
+    pub actions: ActionService,
+}
+
+impl Tool for BatchPatchTextFilesTool {
+    const NAME: &'static str = "batch_patch_text_files";
+    type Args = BatchPatchArgs;
+    type Output = String;
+    type Error = ToolMsgError;
+
+    fn description(&self) -> String {
+        "Apply multiple search-and-replace edits across several files in one batch, with a combined unified diff preview, single user confirmation, and a grouped backup snapshot.".to_string()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    fn call(
+        &self,
+        _ctx: &mut ToolContext,
+        args: Self::Args,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send {
+        let actions = self.actions.clone();
+        async move {
+            let edits = args
+                .edits
+                .into_iter()
+                .map(|e| crate::actions::BatchPatchItem {
+                    path: e.path,
+                    find: e.find,
+                    replace: e.replace,
+                    replace_all: e.replace_all.unwrap_or(false),
+                })
+                .collect();
+            Ok(actions.batch_patch(edits).await?)
+        }
+    }
+}
+
+// ---------- create_from_template ----------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CreateFromTemplateArgs {
+    /// Template id: meeting_notes, weekly_report, study_guide, project_plan, or research_summary.
+    pub template_id: String,
+    /// Destination path ending in .pdf, .docx, .html, .md, or .txt.
+    pub path: String,
+    /// Document title.
+    pub title: String,
+    /// Optional date label (defaults to today).
+    pub date: Option<String>,
+    /// Optional attendee list (meeting notes).
+    pub attendees: Option<String>,
+    /// Optional initial context or notes to fill into the template.
+    pub context: Option<String>,
+}
+
+pub struct CreateFromTemplateTool {
+    pub actions: ActionService,
+}
+
+impl Tool for CreateFromTemplateTool {
+    const NAME: &'static str = "create_from_template";
+    type Args = CreateFromTemplateArgs;
+    type Output = String;
+    type Error = ToolMsgError;
+
+    fn description(&self) -> String {
+        "Create a polished document from a built-in template (meeting notes, weekly report, study guide, project plan, research summary) with diff preview and user confirmation.".to_string()
+    }
+
+    fn parameters(&self) -> Value {
+        args_schema::<Self::Args>()
+    }
+
+    fn call(
+        &self,
+        _ctx: &mut ToolContext,
+        args: Self::Args,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send {
+        let actions = self.actions.clone();
+        async move {
+            Ok(actions
+                .create_from_template(
+                    &args.template_id,
+                    &args.path,
+                    &args.title,
+                    args.date.as_deref().unwrap_or(""),
+                    args.attendees.as_deref().unwrap_or(""),
+                    args.context.as_deref().unwrap_or(""),
+                )
+                .await?)
+        }
+    }
+}

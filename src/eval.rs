@@ -61,12 +61,6 @@ pub fn score_case(
         }
     }
 
-    let is_match = |retrieved: &str| {
-        expected_lower
-            .iter()
-            .any(|exp| retrieved == exp.as_str() || retrieved.ends_with(exp.as_str()))
-    };
-
     let mut matched_expected = HashSet::new();
     let mut first_hit_rank: Option<usize> = None;
     let mut dcg = 0.0;
@@ -86,9 +80,6 @@ pub fn score_case(
             }
         }
     }
-
-    // Fallback check to ensure unused helper isn't flagged.
-    let _ = is_match;
 
     let ideal_hits = expected_lower.len().min(k);
     let idcg: f64 = (1..=ideal_hits)

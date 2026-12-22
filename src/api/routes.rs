@@ -10,17 +10,20 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::actions::backup::BackupManager;
-use crate::actions::confirm::ConfirmationHandler;
+use crate::actions::confirm::{AutoConfirmationHandler, ConfirmationHandler};
 use crate::actions::doc_ops;
 use crate::actions::guard::WorkspaceGuard;
 use crate::actions::pdf_ops;
+use crate::actions::templates;
 use crate::actions::ActionService;
 use crate::eval;
 use crate::extractors::{extract_from_bytes, SupportedFormat};
 use crate::repository::chunk_repository::RetrievedChunk;
 use crate::runtime::{self, AVAILABLE_MODELS};
+use crate::scheduler::{self, ReportSchedule};
 use crate::services::chat_service::ConversationHistory;
 use crate::services::document_service::normalize_path_str;
+use crate::services::rag_service::RetrievalTuning;
 
 use super::dto::*;
 use super::errors::ApiError;
@@ -44,19 +47,45 @@ fn build_history(items: Vec<ChatMessageDto>) -> ConversationHistory {
     history
 }
 
-fn map_sources(sources: Vec<RetrievedChunk>) -> Vec<SourceDto> {
+fn source_relative_path(watched_folder: &Path, absolute_path: &str) -> String {
+    let root = normalize_path_str(watched_folder);
+    let prefix = format!("{}/", root.trim_end_matches('/'));
+    let normalized = normalize_path_str(Path::new(absolute_path));
+    normalized
+        .strip_prefix(&prefix)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| absolute_path.to_string())
+}
+
+fn parse_page_number(section_label: Option<&str>) -> Option<i32> {
+    let label = section_label?.trim();
+    let digits: String = label
+        .strip_prefix("Page ")?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<i32>().ok()
+}
+
+fn map_sources(watched_folder: &Path, sources: Vec<RetrievedChunk>) -> Vec<SourceDto> {
     sources
         .into_iter()
-        .map(|s| SourceDto {
-            document_id: s.document_id,
-            file_name: s.file_name,
-            file_type: s.file_type,
-            chunk_index: s.chunk_index,
-            section_label: s.section_label,
-            heading: s.heading,
-            content: s.content,
-            similarity: s.vector_distance.map(|d| (1.0 - d).clamp(0.0, 1.0)),
-            rrf_score: s.rrf_score,
+        .map(|s| {
+            let page_number = parse_page_number(s.section_label.as_deref());
+            SourceDto {
+                document_id: s.document_id,
+                chunk_id: s.chunk_id,
+                file_path: source_relative_path(watched_folder, &s.file_path),
+                file_name: s.file_name,
+                file_type: s.file_type,
+                chunk_index: s.chunk_index,
+                section_label: s.section_label,
+                heading: s.heading,
+                content: s.content,
+                similarity: s.vector_distance.map(|d| (1.0 - d).clamp(0.0, 1.0)),
+                rrf_score: s.rrf_score,
+                page_number,
+            }
         })
         .collect()
 }
@@ -140,6 +169,7 @@ pub async fn chat(
             top_k,
             req.file_type.as_deref(),
             req.path_prefix.as_deref(),
+            &model_id,
         )
         .await?;
 
@@ -148,8 +178,11 @@ pub async fn chat(
         used_rag: resp.used_rag,
         effective_query: resp.effective_query,
         model: model_id,
-        sources: map_sources(resp.sources),
+        sources: map_sources(&settings.watched_folder, resp.sources),
         touched_paths: Vec::new(),
+        input_tokens: resp.input_tokens,
+        output_tokens: resp.output_tokens,
+        cached: resp.cached,
     }))
 }
 
@@ -178,13 +211,15 @@ pub async fn start_chat_job(
     let confirmer: Arc<dyn ConfirmationHandler> =
         Arc::new(ApiConfirmationHandler::new(job_id.clone(), job_store.clone()));
 
-    let action_service = build_action_service(&state, &settings.watched_folder, confirmer)?;
+    let action_service = build_action_service(&state, &settings.watched_folder, confirmer)?
+        .with_session_id(job_id.clone());
     let completion_model = state.gemini_provider.completion(&model_id).erase();
     let history = build_history(req.history);
     let chat_service = state.chat_service.clone();
     let file_type = req.file_type;
     let path_prefix = req.path_prefix;
     let task_job_id = job_id.clone();
+    let watched_folder = settings.watched_folder.clone();
 
     tokio::spawn(async move {
         match chat_service
@@ -196,6 +231,7 @@ pub async fn start_chat_job(
                 top_k,
                 file_type.as_deref(),
                 path_prefix.as_deref(),
+                &model_id,
             )
             .await
         {
@@ -207,9 +243,12 @@ pub async fn start_chat_job(
                             answer: resp.answer,
                             used_rag: resp.used_rag,
                             effective_query: resp.effective_query,
-                            model: model_id,
-                            sources: map_sources(resp.sources),
+                            model: model_id.clone(),
+                            sources: map_sources(&watched_folder, resp.sources),
                             touched_paths: resp.touched_paths,
+                            input_tokens: resp.input_tokens,
+                            output_tokens: resp.output_tokens,
+                            cached: resp.cached,
                         },
                     )
                     .await;
@@ -271,6 +310,7 @@ pub async fn list_backups(
             timestamp: m.timestamp,
             tool: m.tool,
             summary: m.summary,
+            session_id: m.session_id,
         })
         .collect();
     Ok(Json(items))
@@ -519,6 +559,11 @@ pub async fn get_settings(
         embedding_model: state.embedding_model_name.clone(),
         retrieval_top_k: settings.retrieval_top_k,
         auto_index: settings.auto_index,
+        response_cache_enabled: settings.response_cache_enabled,
+        query_expansion_enabled: settings.query_expansion_enabled,
+        rerank_enabled: settings.rerank_enabled,
+        rrf_k: settings.rrf_k,
+        max_chunks_per_doc: settings.max_chunks_per_doc,
         parser_version: state.parser_version,
         indexed_count: indexed,
         processing_count: processing,
@@ -546,6 +591,30 @@ pub async fn update_settings(
             settings.auto_index = auto_index;
             state.runtime.set_auto_index(auto_index);
         }
+        if let Some(enabled) = req.response_cache_enabled {
+            settings.response_cache_enabled = enabled;
+        }
+        if let Some(enabled) = req.query_expansion_enabled {
+            settings.query_expansion_enabled = enabled;
+        }
+        if let Some(enabled) = req.rerank_enabled {
+            settings.rerank_enabled = enabled;
+        }
+        if let Some(rrf_k) = req.rrf_k {
+            if rrf_k.is_finite() {
+                settings.rrf_k = rrf_k.clamp(1.0, 1000.0);
+            }
+        }
+        if let Some(max_per_doc) = req.max_chunks_per_doc {
+            settings.max_chunks_per_doc = max_per_doc.clamp(1, 10);
+        }
+        state.rag_service.update_tuning(RetrievalTuning {
+            query_expansion_enabled: settings.query_expansion_enabled,
+            rerank_enabled: settings.rerank_enabled,
+            rrf_k: settings.rrf_k,
+            max_chunks_per_doc: settings.max_chunks_per_doc,
+        });
+        state.rag_service.cache().invalidate_retrieval();
         if let Err(e) = settings.save() {
             warn!(error = %e, "Failed to persist folio_settings.json");
         }
@@ -611,6 +680,17 @@ pub async fn change_watched_folder(
         }
     }
 
+    // Isolate retrieval to the active workspace by removing stale documents
+    // indexed from a previously watched folder.
+    let purged_stale = state
+        .document_service
+        .purge_documents_outside(&new_dir)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "Failed to purge stale workspace documents");
+            0
+        });
+
     let preview_dir = new_dir.clone();
     let preview = tokio::task::spawn_blocking(move || runtime::preview_folder(&preview_dir))
         .await
@@ -622,6 +702,7 @@ pub async fn change_watched_folder(
         status: "awaiting_consent",
         auto_index: false,
         preview,
+        purged_stale,
     }))
 }
 
@@ -774,7 +855,22 @@ fn mime_for_ext(ext: &str) -> &'static str {
         }
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "webp" => "image/webp",
         "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" | "aac" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "eml" | "msg" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -958,13 +1054,21 @@ pub async fn save_workspace_content(
     }))
 }
 
-/// Run the RAG evaluation benchmark from Settings UI.
+/// Run the RAG evaluation benchmark from Settings UI (persisted for history/tuning).
 pub async fn run_rag_eval(
     State(state): State<AppState>,
     Json(req): Json<RunEvalRequest>,
 ) -> Result<Json<EvalSummaryDto>, ApiError> {
-    let default_k = state.runtime.settings.read().await.retrieval_top_k as usize;
+    let settings = state.runtime.settings.read().await.clone();
+    let default_k = settings.retrieval_top_k as usize;
     let k = req.top_k.unwrap_or(default_k).clamp(1, 15);
+    let dataset_name = if req.cases.is_some() {
+        "inline".to_string()
+    } else {
+        req.dataset_path
+            .clone()
+            .unwrap_or_else(|| "eval/sample_dataset.json".to_string())
+    };
 
     let summary = if let Some(cases) = req.cases {
         if cases.is_empty() {
@@ -988,7 +1092,60 @@ pub async fn run_rag_eval(
         eval::run_eval_file(&state.rag_service, Path::new(path_str), k).await?
     };
 
+    let feedback = tuning_feedback(&summary, &settings);
+    let run_id = Uuid::new_v4();
+    let now = chrono::Utc::now();
+    let cases_json = serde_json::to_value(
+        summary
+            .cases
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "query": c.query,
+                    "hit": c.hit,
+                    "recall": c.recall,
+                    "reciprocal_rank": c.reciprocal_rank,
+                    "ndcg": c.ndcg,
+                    "retrieved_files": c.retrieved_files,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| serde_json::json!([]));
+    let config_json = serde_json::json!({
+        "query_expansion_enabled": settings.query_expansion_enabled,
+        "rerank_enabled": settings.rerank_enabled,
+        "rrf_k": settings.rrf_k,
+        "max_chunks_per_doc": settings.max_chunks_per_doc,
+        "retrieval_top_k": settings.retrieval_top_k,
+        "feedback": feedback,
+    });
+    if let Err(e) = sqlx::query(
+        "INSERT INTO eval_runs
+         (id, dataset_name, k, total_cases, hit_rate, mean_recall, mrr, mean_ndcg, cases, config, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(run_id)
+    .bind(&dataset_name)
+    .bind(summary.k as i32)
+    .bind(summary.total_cases as i32)
+    .bind(summary.hit_rate)
+    .bind(summary.mean_recall)
+    .bind(summary.mrr)
+    .bind(summary.mean_ndcg)
+    .bind(cases_json)
+    .bind(config_json)
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    {
+        warn!(error = %e, "Failed to persist eval run");
+    }
+
     Ok(Json(EvalSummaryDto {
+        id: Some(run_id),
+        dataset_name: Some(dataset_name),
+        created_at: Some(now),
         total_cases: summary.total_cases,
         k: summary.k,
         hit_rate: summary.hit_rate,
@@ -1007,6 +1164,314 @@ pub async fn run_rag_eval(
                 retrieved_files: c.retrieved_files,
             })
             .collect(),
+        feedback,
+    }))
+}
+
+fn tuning_feedback(summary: &eval::EvalSummary, settings: &crate::runtime::RuntimeSettings) -> Vec<String> {
+    let mut tips = Vec::new();
+    if summary.total_cases == 0 {
+        tips.push("Dataset had no cases; add queries with expected file names.".to_string());
+    }
+    if summary.hit_rate < 0.8 {
+        if !settings.query_expansion_enabled {
+            tips.push("Hit rate below 80%: enable query expansion to broaden keyword recall.".to_string());
+        }
+        if !settings.rerank_enabled {
+            tips.push("Hit rate below 80%: enable lexical reranking to promote overlapping chunks.".to_string());
+        }
+        if settings.retrieval_top_k < 8 {
+            tips.push(format!(
+                "Hit rate below 80%: consider raising retrieval_top_k from {} to 8.",
+                settings.retrieval_top_k
+            ));
+        }
+    }
+    if summary.mean_ndcg < 0.75 && settings.max_chunks_per_doc > 1 {
+        tips.push("nDCG below 0.75: try max_chunks_per_doc = 1 to diversify results across documents.".to_string());
+    }
+    if summary.hit_rate >= 0.9 && summary.mean_ndcg >= 0.8 {
+        tips.push("Strong retrieval quality ? keep the current tuning.".to_string());
+    }
+    if tips.is_empty() {
+        tips.push("No obvious tuning gaps; inspect missed queries for missing or misnamed files.".to_string());
+    }
+    tips
+}
+
+pub async fn list_eval_runs(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<EvalRunDto>>, ApiError> {
+    #[derive(sqlx::FromRow)]
+    struct EvalRunRow {
+        id: Uuid,
+        dataset_name: String,
+        k: i32,
+        total_cases: i32,
+        hit_rate: f64,
+        mean_recall: f64,
+        mrr: f64,
+        mean_ndcg: f64,
+        config: serde_json::Value,
+        created_at: chrono::DateTime<chrono::Utc>,
+    }
+    let rows = sqlx::query_as::<_, EvalRunRow>(
+        "SELECT id, dataset_name, k, total_cases, hit_rate, mean_recall, mrr, mean_ndcg, config, created_at
+         FROM eval_runs ORDER BY created_at DESC LIMIT 50",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| EvalRunDto {
+                id: r.id,
+                dataset_name: r.dataset_name,
+                k: r.k,
+                total_cases: r.total_cases,
+                hit_rate: r.hit_rate,
+                mean_recall: r.mean_recall,
+                mrr: r.mrr,
+                mean_ndcg: r.mean_ndcg,
+                config: r.config,
+                created_at: r.created_at,
+            })
+            .collect(),
+    ))
+}
+
+pub async fn list_eval_datasets() -> Result<Json<Vec<EvalDatasetDto>>, ApiError> {
+    let mut datasets = Vec::new();
+    let dir = Path::new("eval");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap_or_default();
+            let case_count = serde_json::from_str::<Vec<eval::EvalCase>>(&raw)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dataset")
+                .to_string();
+            datasets.push(EvalDatasetDto {
+                name,
+                path: path.to_string_lossy().replace('\\', "/"),
+                case_count,
+            });
+        }
+    }
+    datasets.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Json(datasets))
+}
+
+pub async fn get_cache_stats(
+    State(state): State<AppState>,
+) -> Result<Json<CacheStatsDto>, ApiError> {
+    let stats = state.rag_service.cache().stats().await;
+    Ok(Json(CacheStatsDto {
+        query_entries: stats.query_entries,
+        retrieval_entries: stats.retrieval_entries,
+        response_entries: stats.response_entries,
+        response_hits: stats.response_hits,
+        response_misses: stats.response_misses,
+        response_hit_rate: stats.response_hit_rate,
+        total_input_tokens: stats.total_input_tokens,
+        total_output_tokens: stats.total_output_tokens,
+        saved_input_tokens: stats.saved_input_tokens,
+        saved_output_tokens: stats.saved_output_tokens,
+        corpus_version: stats.corpus_version,
+    }))
+}
+
+pub async fn clear_cache(
+    State(state): State<AppState>,
+) -> Result<Json<CacheStatsDto>, ApiError> {
+    state.rag_service.cache().clear_all().await;
+    get_cache_stats(State(state)).await
+}
+
+pub async fn workspace_status(
+    State(state): State<AppState>,
+) -> Result<Json<WorkspaceStatusDto>, ApiError> {
+    let settings = state.runtime.settings.read().await.clone();
+    let (inside, outside) = state
+        .document_service
+        .count_documents_outside(&settings.watched_folder)
+        .await?;
+    Ok(Json(WorkspaceStatusDto {
+        watched_folder: os_display_path(&settings.watched_folder),
+        auto_index: settings.auto_index,
+        indexed_in_workspace: inside,
+        stale_outside_workspace: outside,
+    }))
+}
+
+pub async fn cleanup_workspace(
+    State(state): State<AppState>,
+) -> Result<Json<CleanupResponseDto>, ApiError> {
+    let watched_folder = state.runtime.settings.read().await.watched_folder.clone();
+    let purged = state
+        .document_service
+        .purge_documents_outside(&watched_folder)
+        .await?;
+    Ok(Json(CleanupResponseDto {
+        purged,
+        message: format!("Removed {} stale document(s) outside the active workspace.", purged),
+    }))
+}
+
+pub async fn list_action_templates() -> Json<Vec<TemplateDto>> {
+    Json(
+        templates::list_templates()
+            .iter()
+            .map(|t| TemplateDto {
+                id: t.id,
+                name: t.name,
+                description: t.description,
+                default_extension: t.default_extension,
+                placeholders: t.placeholders.to_vec(),
+            })
+            .collect(),
+    )
+}
+
+pub async fn apply_action_template(
+    State(state): State<AppState>,
+    Json(req): Json<ApplyTemplateRequest>,
+) -> Result<Json<ActionAckDto>, ApiError> {
+    let watched_folder = state.runtime.settings.read().await.watched_folder.clone();
+    let confirmer: Arc<dyn ConfirmationHandler> = Arc::new(AutoConfirmationHandler);
+    let actions = build_action_service(&state, &watched_folder, confirmer)?
+        .with_session_id("ui-manual");
+    if req.path.trim().is_empty() || req.title.trim().is_empty() {
+        return Err(ApiError::bad_request("path and title are required"));
+    }
+    let msg = actions
+        .create_from_template(
+            &req.template_id,
+            &req.path,
+            &req.title,
+            req.date.as_deref().unwrap_or(""),
+            req.attendees.as_deref().unwrap_or(""),
+            req.context.as_deref().unwrap_or(""),
+        )
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(ActionAckDto {
+        status: "created",
+        message: msg,
+    }))
+}
+
+pub async fn apply_batch_patch(
+    State(state): State<AppState>,
+    Json(req): Json<BatchPatchRequest>,
+) -> Result<Json<ActionAckDto>, ApiError> {
+    let watched_folder = state.runtime.settings.read().await.watched_folder.clone();
+    let confirmer: Arc<dyn ConfirmationHandler> = Arc::new(AutoConfirmationHandler);
+    let actions = build_action_service(&state, &watched_folder, confirmer)?
+        .with_session_id("ui-manual");
+    let msg = actions
+        .batch_patch(req.edits)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(ActionAckDto {
+        status: "applied",
+        message: msg,
+    }))
+}
+
+pub async fn list_report_schedules(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ReportSchedule>>, ApiError> {
+    Ok(Json(scheduler::list_schedules(&state.pool).await?))
+}
+
+pub async fn create_report_schedule(
+    State(state): State<AppState>,
+    Json(req): Json<CreateScheduleRequest>,
+) -> Result<Json<ReportSchedule>, ApiError> {
+    if req.name.trim().is_empty() || req.prompt.trim().is_empty() || req.output_path.trim().is_empty() {
+        return Err(ApiError::bad_request("name, prompt, and output_path are required"));
+    }
+    let row = scheduler::create_schedule(
+        &state.pool,
+        req.name.trim(),
+        req.prompt.trim(),
+        req.interval_minutes,
+        req.output_path.trim(),
+        req.enabled,
+    )
+    .await?;
+    Ok(Json(row))
+}
+
+pub async fn update_report_schedule(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<Uuid>,
+    Json(req): Json<UpdateScheduleRequest>,
+) -> Result<Json<ReportSchedule>, ApiError> {
+    scheduler::set_schedule_enabled(&state.pool, &id, req.enabled)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("Schedule not found"))
+}
+
+pub async fn delete_report_schedule(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<ActionAckDto>, ApiError> {
+    if scheduler::delete_schedule(&state.pool, &id).await? {
+        Ok(Json(ActionAckDto {
+            status: "deleted",
+            message: "Schedule deleted".to_string(),
+        }))
+    } else {
+        Err(ApiError::not_found("Schedule not found"))
+    }
+}
+
+pub async fn run_report_schedule(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<ActionAckDto>, ApiError> {
+    let schedules = scheduler::list_schedules(&state.pool).await?;
+    let schedule = schedules
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| ApiError::not_found("Schedule not found"))?;
+    let watched_folder = state.runtime.settings.read().await.watched_folder.clone();
+    let confirmer: Arc<dyn ConfirmationHandler> = Arc::new(AutoConfirmationHandler);
+    let actions = build_action_service(&state, &watched_folder, confirmer)?
+        .with_session_id("scheduler-manual");
+    let msg = scheduler::run_schedule_now(&state.pool, &state.chat_service, &actions, &schedule)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(ActionAckDto {
+        status: "generated",
+        message: msg,
+    }))
+}
+
+pub async fn undo_session_actions(
+    State(state): State<AppState>,
+    Json(req): Json<UndoSessionRequest>,
+) -> Result<Json<UndoSessionResponseDto>, ApiError> {
+    let watched_folder = state.runtime.settings.read().await.watched_folder.clone();
+    let confirmer: Arc<dyn ConfirmationHandler> = Arc::new(AutoConfirmationHandler);
+    let actions = build_action_service(&state, &watched_folder, confirmer)?;
+    let results = actions
+        .undo_session(req.session_id.trim())
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(UndoSessionResponseDto {
+        status: if results.is_empty() { "empty" } else { "undone" },
+        undone_count: results.len(),
+        summaries: results.into_iter().map(|r| r.summary).collect(),
     }))
 }
 

@@ -6,7 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::actions::ActionService;
-use crate::services::rag_service::{format_context_for_prompt, RagService};
+use crate::services::rag_service::{
+    format_context_for_prompt_numbered, RagService, SourceRegistry,
+};
 
 use super::ToolMsgError;
 
@@ -212,6 +214,9 @@ pub struct SearchKnowledgeBaseArgs {
 
 pub struct SearchKnowledgeBaseTool {
     pub rag_service: RagService,
+    /// Shared per-turn source registry so tool-driven searches receive stable
+    /// `[Source N]` numbers and can surface as UI citation chips.
+    pub sources: SourceRegistry,
 }
 
 impl Tool for SearchKnowledgeBaseTool {
@@ -234,12 +239,14 @@ impl Tool for SearchKnowledgeBaseTool {
         args: Self::Args,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send {
         let rag = self.rag_service.clone();
+        let sources = self.sources.clone();
         async move {
             let k = args.top_k.unwrap_or(5).clamp(1, 15);
             let chunks = rag
                 .retrieve(&args.query, k, args.file_type.as_deref(), None)
                 .await?;
-            Ok(format_context_for_prompt(&chunks))
+            let numbers = sources.register(&chunks).await;
+            Ok(format_context_for_prompt_numbered(&chunks, &numbers))
         }
     }
 }

@@ -9,6 +9,7 @@ mod models;
 mod processing;
 mod repository;
 mod runtime;
+mod scheduler;
 mod services;
 mod tools;
 mod watcher;
@@ -100,6 +101,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         config.query_cache_ttl,
         config.retrieval_cache_capacity,
         config.retrieval_cache_ttl,
+        config.response_cache_capacity,
+        config.response_cache_ttl,
     ));
     let path_locks = Arc::new(PathLocks::default());
 
@@ -111,6 +114,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         path_locks,
     );
     let rag_service = RagService::new(pool.clone(), embedding_model, &config, cache);
+    rag_service.update_tuning(services::rag_service::RetrievalTuning {
+        query_expansion_enabled: runtime_settings.query_expansion_enabled,
+        rerank_enabled: runtime_settings.rerank_enabled,
+        rrf_k: runtime_settings.rrf_k,
+        max_chunks_per_doc: runtime_settings.max_chunks_per_doc,
+    });
 
     // Optional offline/online RAG benchmark mode: `cargo run -- --eval eval/sample_dataset.json`
     if let Some(eval_path) = parse_eval_arg() {
@@ -140,6 +149,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 6. Set up workspace directory & runtime watcher manager
     let active_dir = runtime_settings.watched_folder.clone();
     fs::create_dir_all(&active_dir)?;
+    // Workspace isolation: only documents inside the active folder remain indexed.
+    match document_service.purge_documents_outside(&active_dir).await {
+        Ok(0) => {}
+        Ok(removed) => info!(removed, dir = ?active_dir, "Purged stale documents outside active workspace on startup"),
+        Err(e) => warn!(error = %e, "Failed to purge stale workspace documents on startup"),
+    }
     let runtime_state = RuntimeState::new(runtime_settings.clone());
 
     let guard = Arc::new(WorkspaceGuard::new(&active_dir)?);
@@ -158,6 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         rag_service.clone(),
         action_service.clone(),
         runtime_settings.retrieval_top_k,
+        runtime_state.settings.clone(),
     );
 
     // 7. Start recursive filesystem watcher
@@ -167,6 +183,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // HTTP API server mode for Folio Desktop App & future NestJS gateway: `cargo run -- --serve`
     if has_flag("--serve") {
+        // Background scheduler for user-defined scheduled reports.
+        {
+            let pool_loop = pool.clone();
+            let chat_loop = chat_service.clone();
+            let runtime_loop = runtime_state.clone();
+            let docs_loop = document_service.clone();
+            let backup_cap = config.backup_max_operations;
+            let shell_t = config.shell_timeout;
+            tokio::spawn(async move {
+                scheduler::run_scheduler_loop(
+                    pool_loop,
+                    chat_loop,
+                    runtime_loop,
+                    docs_loop,
+                    backup_cap,
+                    shell_t,
+                )
+                .await;
+            });
+        }
+
         if runtime_settings.auto_index {
             let scan_dir = active_dir.clone();
             let scan_service = document_service.clone();

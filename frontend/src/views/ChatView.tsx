@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import { ArrowUp, FileText, Loader2 } from "lucide-react";
-import type { PendingApproval } from "../api/types";
+import type { PendingApproval, SourceItem } from "../api/types";
 import type { ChatThread, Message } from "../store/chats";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { SourceRow } from "../components/SourceChip";
@@ -17,6 +17,14 @@ interface ChatViewProps {
   onSend: (message: string) => void;
   onDecideApproval: (approvalId: string, approve: boolean) => Promise<void>;
   onOpenDocument: (path: string, documentId?: string | null) => void;
+  onOpenSource: (source: SourceItem) => void;
+}
+
+function linkCitationsInMarkdown(content: string): string {
+  return content.replace(
+    /\[Source\s+(\d+)([^\]]*)\]/gi,
+    (match, num: string) => `[${match}](folio-cite:${num})`,
+  );
 }
 
 const SUGGESTIONS = [
@@ -33,6 +41,7 @@ export function ChatView({
   onSend,
   onDecideApproval,
   onOpenDocument,
+  onOpenSource,
 }: ChatViewProps) {
   const [draft, setDraft] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -100,8 +109,41 @@ export function ChatView({
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm, remarkMath]}
                         rehypePlugins={[rehypeKatex]}
+                        components={{
+                          a: ({ href, children }) => {
+                            if (href?.startsWith("folio-cite:")) {
+                              const num = Number(href.slice("folio-cite:".length));
+                              const source = msg.sources?.[num - 1];
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (source) {
+                                      onOpenSource(source);
+                                    } else if (msg.sources && msg.sources.length > 0) {
+                                      onOpenSource(msg.sources[0]);
+                                    }
+                                  }}
+                                  className="mx-0.5 inline-flex items-center rounded border border-[var(--color-primary)]/30 bg-[var(--color-secondary-container)] px-1.5 py-0.5 align-baseline font-mono text-[11.5px] font-medium text-[var(--color-primary)] transition-colors hover:bg-[var(--color-secondary-container)]/70"
+                                  title={
+                                    source
+                                      ? `Open ${source.file_name}${source.section_label ? ` ? ${source.section_label}` : ""}`
+                                      : "Open cited source"
+                                  }
+                                >
+                                  {children}
+                                </button>
+                              );
+                            }
+                            return (
+                              <a href={href} target="_blank" rel="noreferrer">
+                                {children}
+                              </a>
+                            );
+                          },
+                        }}
                       >
-                        {msg.content}
+                        {linkCitationsInMarkdown(msg.content)}
                       </ReactMarkdown>
                     </div>
                     {msg.touchedPaths && msg.touchedPaths.length > 0 && (
@@ -119,11 +161,20 @@ export function ChatView({
                         ))}
                       </div>
                     )}
+                    {msg.usage && (
+                      <div className="mt-2 flex items-center gap-2 font-mono text-[10.5px] text-[var(--color-ink-muted)]">
+                        {msg.usage.cached && (
+                          <span className="rounded bg-[var(--color-secondary-container)] px-1.5 py-0.5 text-[var(--color-primary)]">
+                            cached
+                          </span>
+                        )}
+                        <span>
+                          {msg.usage.inputTokens} in / {msg.usage.outputTokens} out tokens
+                        </span>
+                      </div>
+                    )}
                     {msg.sources && msg.sources.length > 0 && (
-                      <SourceRow
-                        sources={msg.sources}
-                        onOpenDocument={(name, docId) => onOpenDocument(name, docId)}
-                      />
+                      <SourceRow sources={msg.sources} onOpenDocument={onOpenSource} />
                     )}
                   </article>
                 ),

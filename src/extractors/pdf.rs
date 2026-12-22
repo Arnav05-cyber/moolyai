@@ -3,12 +3,12 @@ use anyhow::{Context, Result};
 use super::{ContentBlock, DocumentSection, ExtractedDocument, SupportedFormat};
 
 pub fn extract(bytes: &[u8]) -> Result<ExtractedDocument> {
-    let pages = match pdf_extract::extract_text_from_mem_by_pages(bytes) {
-        Ok(pages) => pages,
+    let (pages, fallback) = match pdf_extract::extract_text_from_mem_by_pages(bytes) {
+        Ok(pages) => (pages, false),
         Err(_) => {
             let full_text = pdf_extract::extract_text_from_mem(bytes)
                 .context("Failed to extract text from PDF")?;
-            vec![full_text]
+            (vec![full_text], true)
         }
     };
 
@@ -22,13 +22,17 @@ pub fn extract(bytes: &[u8]) -> Result<ExtractedDocument> {
         }
 
         let page_num = idx + 1;
-        let label = if multiple_pages {
-            Some(format!("Page {}", page_num))
+        // When per-page extraction fails we only have one combined blob; avoid
+        // claiming it is "Page 1" because that would mislead citations.
+        let (label, section_index) = if fallback {
+            (Some("PDF".to_string()), None)
+        } else if multiple_pages {
+            (Some(format!("Page {}", page_num)), Some(page_num))
         } else {
-            Some("Page 1".to_string())
+            (Some("Page 1".to_string()), Some(page_num))
         };
 
-        sections.push(DocumentSection::new(label, Some(page_num), blocks));
+        sections.push(DocumentSection::new(label, section_index, blocks));
     }
 
     if sections.is_empty() {

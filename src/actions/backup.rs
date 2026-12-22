@@ -22,6 +22,8 @@ pub struct BackupManifest {
     pub timestamp: DateTime<Utc>,
     pub tool: String,
     pub summary: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub backed_up_files: Vec<BackupFileEntry>,
     pub created_paths: Vec<PathBuf>,
     pub created_dirs: Vec<PathBuf>,
@@ -54,6 +56,15 @@ impl BackupManager {
     }
 
     pub fn begin_operation(&self, tool: &str, summary: &str) -> Result<OperationBackup> {
+        self.begin_operation_in_session(tool, summary, None)
+    }
+
+    pub fn begin_operation_in_session(
+        &self,
+        tool: &str,
+        summary: &str,
+        session_id: Option<&str>,
+    ) -> Result<OperationBackup> {
         let id = format!(
             "{}_{}",
             Utc::now().format("%Y%m%dT%H%M%SZ"),
@@ -68,6 +79,7 @@ impl BackupManager {
             timestamp: Utc::now(),
             tool: tool.to_string(),
             summary: summary.to_string(),
+            session_id: session_id.map(|s| s.to_string()),
             backed_up_files: Vec::new(),
             created_paths: Vec::new(),
             created_dirs: Vec::new(),
@@ -112,7 +124,22 @@ impl BackupManager {
         let Some(latest) = manifests.into_iter().next() else {
             return Ok(None);
         };
+        self.undo_manifest(latest).map(Some)
+    }
 
+    /// Undo all backup operations belonging to a chat/action session (newest first).
+    pub fn undo_session(&self, session_id: &str) -> Result<Vec<UndoResult>> {
+        let manifests = self.list_backups()?;
+        let mut results = Vec::new();
+        for manifest in manifests {
+            if manifest.session_id.as_deref() == Some(session_id) {
+                results.push(self.undo_manifest(manifest)?);
+            }
+        }
+        Ok(results)
+    }
+
+    fn undo_manifest(&self, latest: BackupManifest) -> Result<UndoResult> {
         let op_dir = self.backup_root.join(&latest.operation_id);
         let files_dir = op_dir.join("files");
         let mut restored_paths = Vec::new();
@@ -164,12 +191,12 @@ impl BackupManager {
             latest.summary
         ));
 
-        Ok(Some(UndoResult {
+        Ok(UndoResult {
             operation_id: latest.operation_id,
             summary: latest.summary,
             restored_paths,
             removed_created_paths,
-        }))
+        })
     }
 
     pub fn append_audit(&self, line: &str) {

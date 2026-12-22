@@ -5,6 +5,7 @@ pub mod doc_ops;
 pub mod guard;
 pub mod pdf_ops;
 pub mod shell_ops;
+pub mod templates;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,15 @@ use guard::WorkspaceGuard;
 use pdf_ops::{atomic_write_bytes, PdfInfo};
 use shell_ops::CommandOutput;
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct BatchPatchItem {
+    pub path: String,
+    pub find: String,
+    pub replace: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
 /// Orchestrates all workspace actions with strict sandboxing, preview/diff,
 /// explicit user confirmation, automatic backup snapshots, and RAG re-indexing.
 #[derive(Clone)]
@@ -35,6 +45,8 @@ pub struct ActionService {
     pub shell_timeout: Duration,
     /// Optional tracker collecting relative paths edited/created/inspected during a chat turn.
     pub touched_paths: Arc<tokio::sync::Mutex<Vec<String>>>,
+    /// Optional chat/job session id recorded in backup manifests for grouped undo.
+    pub session_id: Option<String>,
 }
 
 impl ActionService {
@@ -52,7 +64,18 @@ impl ActionService {
             document_service,
             shell_timeout,
             touched_paths: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            session_id: None,
         }
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    fn begin_op(&self, tool: &str, summary: &str) -> Result<backup::OperationBackup> {
+        self.backups
+            .begin_operation_in_session(tool, summary, self.session_id.as_deref())
     }
 
     pub async fn record_touched(&self, abs_path: &Path) {
@@ -207,7 +230,7 @@ impl ActionService {
         };
         self.require_approval(&plan).await?;
 
-        let mut backup = self.backups.begin_operation(&plan.tool, &plan.summary)?;
+        let mut backup = self.begin_op(&plan.tool, &plan.summary)?;
         if exists {
             backup.snapshot_file(&resolved, false)?;
         } else {
@@ -261,7 +284,7 @@ impl ActionService {
         };
         self.require_approval(&plan).await?;
 
-        let mut backup = self.backups.begin_operation(&plan.tool, &plan.summary)?;
+        let mut backup = self.begin_op(&plan.tool, &plan.summary)?;
         backup.snapshot_file(&resolved, false)?;
         if let Err(e) = atomic_write_bytes(&resolved, new.as_bytes()) {
             backup.abort();
@@ -293,7 +316,7 @@ impl ActionService {
         };
         self.require_approval(&plan).await?;
 
-        let mut backup = self.backups.begin_operation(&plan.tool, &plan.summary)?;
+        let mut backup = self.begin_op(&plan.tool, &plan.summary)?;
         fs::create_dir_all(&resolved)?;
         backup.record_created_dir(&resolved);
         let op_id = backup.finalize()?;
@@ -324,7 +347,7 @@ impl ActionService {
         };
         self.require_approval(&plan).await?;
 
-        let mut backup = self.backups.begin_operation(&plan.tool, &plan.summary)?;
+        let mut backup = self.begin_op(&plan.tool, &plan.summary)?;
         if src.is_file() {
             backup.snapshot_file(&src, true)?;
         }
@@ -379,7 +402,7 @@ impl ActionService {
         };
         self.require_approval(&plan).await?;
 
-        let mut backup = self.backups.begin_operation(&plan.tool, &plan.summary)?;
+        let mut backup = self.begin_op(&plan.tool, &plan.summary)?;
         if overwrite {
             backup.snapshot_file(&dst, false)?;
         } else {
@@ -415,7 +438,7 @@ impl ActionService {
         };
         self.require_approval(&plan).await?;
 
-        let mut backup = self.backups.begin_operation(&plan.tool, &plan.summary)?;
+        let mut backup = self.begin_op(&plan.tool, &plan.summary)?;
         backup.snapshot_file(&resolved, true)?;
         fs::remove_file(&resolved)?;
         let op_id = backup.finalize()?;
@@ -451,7 +474,7 @@ impl ActionService {
         };
         self.require_approval(&plan).await?;
 
-        let mut backup = self.backups.begin_operation(&plan.tool, &plan.summary)?;
+        let mut backup = self.begin_op(&plan.tool, &plan.summary)?;
         if output_path.is_file() {
             backup.snapshot_file(&output_path, false)?;
         } else {
@@ -624,6 +647,101 @@ impl ActionService {
         .await
     }
 
+    /// Apply multiple search-and-replace edits across files as a single reviewed
+    /// batch (one combined diff preview, one approval, one backup operation).
+    pub async fn batch_patch(&self, edits: Vec<BatchPatchItem>) -> Result<String> {
+        if edits.is_empty() {
+            anyhow::bail!("No edits provided");
+        }
+        struct PreparedEdit {
+            resolved: PathBuf,
+            rel: String,
+            old: String,
+            new: String,
+            count: usize,
+        }
+        let mut prepared = Vec::with_capacity(edits.len());
+        let mut previews = Vec::new();
+        for edit in edits {
+            if edit.find.is_empty() {
+                anyhow::bail!("Search pattern 'find' must not be empty for '{}'", edit.path);
+            }
+            let resolved = self.guard.resolve_safe(&edit.path, false)?;
+            let rel = self.guard.relative_display(&resolved);
+            let old = fs::read_to_string(&resolved)
+                .with_context(|| format!("Failed to read '{}' as UTF-8 text", rel))?;
+            let count = old.matches(&edit.find).count();
+            if count == 0 {
+                anyhow::bail!("Text '{}' not found in '{}'", edit.find, rel);
+            }
+            let new = if edit.replace_all {
+                old.replace(&edit.find, &edit.replace)
+            } else {
+                old.replacen(&edit.find, &edit.replace, 1)
+            };
+            previews.push(unified_diff(&rel, &old, &new));
+            prepared.push(PreparedEdit {
+                resolved,
+                rel,
+                old,
+                new,
+                count: if edit.replace_all { count } else { 1 },
+            });
+        }
+
+        let targets: Vec<String> = prepared.iter().map(|p| p.rel.clone()).collect();
+        let plan = ActionPlan {
+            tool: "batch_patch_text_files".to_string(),
+            summary: format!("Apply batch edits to {} file(s)", prepared.len()),
+            targets,
+            preview: previews.join("\n\n====================\n\n"),
+            is_destructive: true,
+        };
+        self.require_approval(&plan).await?;
+
+        let mut backup = self.begin_op(&plan.tool, &plan.summary)?;
+        for item in &prepared {
+            backup.snapshot_file(&item.resolved, false)?;
+        }
+        for item in &prepared {
+            if let Err(e) = atomic_write_bytes(&item.resolved, item.new.as_bytes()) {
+                backup.abort();
+                return Err(e);
+            }
+        }
+        let op_id = backup.finalize()?;
+
+        let mut total_replacements = 0usize;
+        let mut names = Vec::new();
+        for item in &prepared {
+            let _ = &item.old;
+            total_replacements += item.count;
+            names.push(item.rel.clone());
+            self.record_touched(&item.resolved).await;
+            self.sync_after_write(&item.resolved).await;
+        }
+        Ok(format!(
+            "Updated {} file(s) ({} replacement(s): {}; backup op: {})",
+            prepared.len(),
+            total_replacements,
+            names.join(", "),
+            op_id
+        ))
+    }
+
+    pub async fn create_from_template(
+        &self,
+        template_id: &str,
+        path: &str,
+        title: &str,
+        date: &str,
+        attendees: &str,
+        context: &str,
+    ) -> Result<String> {
+        let markdown = templates::render_template(template_id, title, date, attendees, context)?;
+        self.create_document(path, title, &markdown).await
+    }
+
     pub async fn run_command(
         &self,
         program: &str,
@@ -712,5 +830,19 @@ impl ActionService {
         }
 
         Ok(Some(result))
+    }
+
+    /// Undo every operation recorded under a chat/action session.
+    pub async fn undo_session(&self, session_id: &str) -> Result<Vec<UndoResult>> {
+        let results = self.backups.undo_session(session_id)?;
+        for result in &results {
+            for path in &result.removed_created_paths {
+                self.sync_after_delete(path).await;
+            }
+            for path in &result.restored_paths {
+                self.sync_after_write(path).await;
+            }
+        }
+        Ok(results)
     }
 }

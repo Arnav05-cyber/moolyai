@@ -30,7 +30,10 @@ pub struct ChatRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct SourceDto {
     pub document_id: Uuid,
+    pub chunk_id: Uuid,
     pub file_name: String,
+    /// Workspace-relative path suitable for opening in DocumentPanel.
+    pub file_path: String,
     pub file_type: Option<String>,
     pub chunk_index: i32,
     pub section_label: Option<String>,
@@ -38,6 +41,7 @@ pub struct SourceDto {
     pub content: String,
     pub similarity: Option<f64>,
     pub rrf_score: f64,
+    pub page_number: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,6 +52,9 @@ pub struct ChatResponseDto {
     pub model: String,
     pub sources: Vec<SourceDto>,
     pub touched_paths: Vec<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,6 +92,7 @@ pub struct BackupItemDto {
     pub timestamp: DateTime<Utc>,
     pub tool: String,
     pub summary: String,
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -169,6 +177,11 @@ pub struct SettingsResponseDto {
     pub embedding_model: String,
     pub retrieval_top_k: i64,
     pub auto_index: bool,
+    pub response_cache_enabled: bool,
+    pub query_expansion_enabled: bool,
+    pub rerank_enabled: bool,
+    pub rrf_k: f64,
+    pub max_chunks_per_doc: usize,
     pub parser_version: i32,
     pub indexed_count: i64,
     pub processing_count: i64,
@@ -180,6 +193,11 @@ pub struct UpdateSettingsRequest {
     pub completion_model: Option<String>,
     pub retrieval_top_k: Option<i64>,
     pub auto_index: Option<bool>,
+    pub response_cache_enabled: Option<bool>,
+    pub query_expansion_enabled: Option<bool>,
+    pub rerank_enabled: Option<bool>,
+    pub rrf_k: Option<f64>,
+    pub max_chunks_per_doc: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,6 +211,8 @@ pub struct WorkspaceFolderResponseDto {
     pub status: &'static str,
     pub auto_index: bool,
     pub preview: crate::runtime::FolderPreview,
+    #[serde(default)]
+    pub purged_stale: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,6 +286,9 @@ pub struct EvalCaseResultDto {
 
 #[derive(Debug, Serialize)]
 pub struct EvalSummaryDto {
+    pub id: Option<Uuid>,
+    pub dataset_name: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
     pub total_cases: usize,
     pub k: usize,
     pub hit_rate: f64,
@@ -273,6 +296,7 @@ pub struct EvalSummaryDto {
     pub mrr: f64,
     pub mean_ndcg: f64,
     pub cases: Vec<EvalCaseResultDto>,
+    pub feedback: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -287,4 +311,113 @@ pub struct DeleteDocumentResponseDto {
 pub struct ActionAckDto {
     pub status: &'static str,
     pub message: String,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct EvalRunDto {
+    pub id: Uuid,
+    pub dataset_name: String,
+    pub k: i32,
+    pub total_cases: i32,
+    pub hit_rate: f64,
+    pub mean_recall: f64,
+    pub mrr: f64,
+    pub mean_ndcg: f64,
+    pub created_at: DateTime<Utc>,
+    pub config: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EvalDatasetDto {
+    pub name: String,
+    pub path: String,
+    pub case_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CacheStatsDto {
+    pub query_entries: u64,
+    pub retrieval_entries: u64,
+    pub response_entries: u64,
+    pub response_hits: u64,
+    pub response_misses: u64,
+    pub response_hit_rate: f64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub saved_input_tokens: u64,
+    pub saved_output_tokens: u64,
+    pub corpus_version: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceStatusDto {
+    pub watched_folder: String,
+    pub auto_index: bool,
+    pub indexed_in_workspace: u64,
+    pub stale_outside_workspace: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CleanupResponseDto {
+    pub purged: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TemplateDto {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub default_extension: &'static str,
+    pub placeholders: Vec<&'static str>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApplyTemplateRequest {
+    pub template_id: String,
+    pub path: String,
+    pub title: String,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub attendees: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchPatchRequest {
+    pub edits: Vec<crate::actions::BatchPatchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UndoSessionRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UndoSessionResponseDto {
+    pub status: &'static str,
+    pub undone_count: usize,
+    pub summaries: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateScheduleRequest {
+    pub name: String,
+    pub prompt: String,
+    pub interval_minutes: i32,
+    pub output_path: String,
+    #[serde(default = "default_schedule_enabled")]
+    pub enabled: bool,
+}
+
+fn default_schedule_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateScheduleRequest {
+    pub enabled: bool,
 }

@@ -16,7 +16,12 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
-import type { ChunkPreview, PendingApproval, WorkspaceContent } from "../api/types";
+import type {
+  ChunkPreview,
+  CitationFocus,
+  PendingApproval,
+  WorkspaceContent,
+} from "../api/types";
 
 export type PanelTab = "preview" | "edit" | "diff" | "chunks";
 
@@ -25,6 +30,8 @@ interface DocumentPanelProps {
   filePath: string;
   /** Optional DB document ID to load stored chunks/embeddings metadata. */
   documentId?: string | null;
+  /** Cited chunk/page context when opened from a chat citation. */
+  citation?: CitationFocus | null;
   /** Incremented after edits so iframe/content reload cleanly. */
   revision: number;
   /** Optional pending approval matching this file for live Diff view. */
@@ -37,6 +44,7 @@ interface DocumentPanelProps {
 export function DocumentPanel({
   filePath,
   documentId,
+  citation,
   revision,
   pendingApproval,
   onDecideApproval,
@@ -47,7 +55,9 @@ export function DocumentPanel({
   const [chunks, setChunks] = useState<ChunkPreview[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<PanelTab>(pendingApproval ? "diff" : "preview");
+  const [tab, setTab] = useState<PanelTab>(
+    pendingApproval ? "diff" : citation && documentId ? "chunks" : "preview",
+  );
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -81,6 +91,22 @@ export function DocumentPanel({
       setTab("preview");
     }
   }, [pendingApproval?.id]);
+
+  useEffect(() => {
+    if (citation) {
+      setTab(documentId ? "chunks" : "preview");
+    }
+  }, [citation?.chunkId, citation?.chunkIndex, documentId]);
+
+  useEffect(() => {
+    if (tab !== "chunks" || !citation || citation.chunkIndex == null) return;
+    const target = window.document.getElementById(
+      `folio-chunk-${citation.chunkIndex}`,
+    );
+    if (target) {
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }, [tab, citation?.chunkIndex, chunks.length]);
 
   useEffect(() => {
     if (!documentId) {
@@ -132,6 +158,9 @@ export function DocumentPanel({
 
   const isDirty = content?.editable && draft !== (content.raw_text ?? "");
   const isPdf = content?.file_type === "pdf";
+  const isImage = content?.file_type === "image";
+  const isAudio = content?.file_type === "audio";
+  const isVideo = content?.file_type === "video";
 
   return (
     <aside className="flex h-full w-[46%] min-w-[360px] max-w-[700px] shrink-0 flex-col border-l border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)]">
@@ -273,6 +302,42 @@ export function DocumentPanel({
           </div>
         )}
 
+        {citation && !loading && (
+          <div className="mx-4 mt-4 rounded-lg border border-[var(--color-primary)]/35 bg-[var(--color-secondary-container)]/55 p-3.5">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] font-medium text-[var(--color-primary)]">
+              <span className="rounded bg-[var(--color-surface-bright)] px-1.5 py-0.5">
+                Cited source
+              </span>
+              {citation.pageNumber != null && <span>p. {citation.pageNumber}</span>}
+              {citation.sectionLabel && <span>{citation.sectionLabel}</span>}
+              {citation.heading && (
+                <span className="font-sans font-normal text-[var(--color-ink-secondary)]">
+                  {citation.heading}
+                </span>
+              )}
+              {citation.chunkIndex != null && (
+                <span className="text-[var(--color-ink-muted)]">
+                  chunk #{citation.chunkIndex}
+                </span>
+              )}
+              {documentId && (
+                <button
+                  type="button"
+                  onClick={() => setTab("chunks")}
+                  className="ml-auto rounded px-1.5 py-0.5 text-[11px] underline-offset-2 hover:underline"
+                >
+                  View highlighted chunk
+                </button>
+              )}
+            </div>
+            {citation.excerpt && (
+              <p className="mt-2 whitespace-pre-wrap text-[12.5px] leading-relaxed text-[var(--color-ink-secondary)]">
+                "{citation.excerpt.trim()}"
+              </p>
+            )}
+          </div>
+        )}
+
         {tab === "diff" && pendingApproval ? (
           <div className="flex h-full flex-col p-4">
             <div className="mb-3">
@@ -323,10 +388,17 @@ export function DocumentPanel({
                 No indexed chunks stored for this document.
               </p>
             ) : (
-              chunks.map((c) => (
+              chunks.map((c) => {
+                const isCited = citation?.chunkIndex != null && citation.chunkIndex === c.chunk_index;
+                return (
                 <div
                   key={c.chunk_index}
-                  className="rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface)] p-3.5"
+                  id={`folio-chunk-${c.chunk_index}`}
+                  className={`rounded-lg border p-3.5 transition-colors ${
+                    isCited
+                      ? "border-[var(--color-primary)]/50 bg-[var(--color-secondary-container)]/45 ring-2 ring-[var(--color-primary)]/15"
+                      : "border-[var(--color-outline-variant)] bg-[var(--color-surface)]"
+                  }`}
                 >
                   <div className="mb-1.5 flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-[var(--color-primary)]">
                     <span>Chunk #{c.chunk_index}</span>
@@ -343,7 +415,8 @@ export function DocumentPanel({
                     {c.content}
                   </p>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         ) : loading ? (
@@ -365,6 +438,45 @@ export function DocumentPanel({
             title={content.file_name}
             className="h-full w-full border-0 bg-[var(--color-surface-container)]"
           />
+        ) : isImage && content ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 bg-[var(--color-surface-container)] p-6">
+            <img
+              src={api.workspaceFileUrl(content.path, localVersion + revision)}
+              alt={content.file_name}
+              className="max-h-[60%] max-w-full rounded-lg border border-[var(--color-outline-variant)] object-contain shadow-sm"
+            />
+            {content.extracted_markdown && (
+              <div className="max-h-[35%] w-full overflow-auto rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-bright)] p-3.5 text-[12.5px] whitespace-pre-wrap text-[var(--color-ink-secondary)]">
+                {content.extracted_markdown}
+              </div>
+            )}
+          </div>
+        ) : isAudio && content ? (
+          <div className="flex h-full flex-col items-center justify-center gap-4 p-6">
+            <audio
+              controls
+              src={api.workspaceFileUrl(content.path, localVersion + revision)}
+              className="w-full max-w-md"
+            />
+            {content.extracted_markdown && (
+              <div className="w-full overflow-auto rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface)] p-4 text-[12.5px] whitespace-pre-wrap text-[var(--color-ink-secondary)]">
+                {content.extracted_markdown}
+              </div>
+            )}
+          </div>
+        ) : isVideo && content ? (
+          <div className="flex h-full flex-col items-center gap-4 p-6">
+            <video
+              controls
+              src={api.workspaceFileUrl(content.path, localVersion + revision)}
+              className="max-h-[60%] w-full rounded-lg border border-[var(--color-outline-variant)] bg-black"
+            />
+            {content.extracted_markdown && (
+              <div className="w-full flex-1 overflow-auto rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface)] p-4 text-[12.5px] whitespace-pre-wrap text-[var(--color-ink-secondary)]">
+                {content.extracted_markdown}
+              </div>
+            )}
+          </div>
         ) : content?.extracted_markdown || content?.raw_text ? (
           <div className="folio-prose p-6">
             <ReactMarkdown

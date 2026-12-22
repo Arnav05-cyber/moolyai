@@ -22,9 +22,11 @@ pub fn chunk_document(
     assert!(overlap_size < chunk_size);
 
     let mut all_chunks = Vec::new();
-    let mut heading_stack: Vec<(u8, String)> = Vec::new();
 
     for section in &doc.sections {
+        // Headings are scoped to a single section (page/slide/sheet) and must never
+        // leak into the next section's breadcrumb metadata.
+        let mut heading_stack: Vec<(u8, String)> = Vec::new();
         let section_chunks = chunk_section(
             section,
             doc.title.as_deref(),
@@ -300,6 +302,7 @@ fn prepend_context_prefix(
         (Some(title), Some(label)) if !body.starts_with(label) => {
             format!("[{} | {}]\n{}", title, label, body)
         }
+        (Some(title), None) => format!("[{}]\n{}", title, body),
         (None, Some(label)) => format!("[{}]\n{}", label, body),
         _ => body.to_string(),
     }
@@ -626,7 +629,7 @@ mod tests {
         assert_eq!(chunks[0].heading.as_deref(), Some("Caching"));
         assert!(chunks[0].content.contains("Systems | Slide 1"));
         assert_eq!(chunks[1].section_label.as_deref(), Some("Slide 2"));
-        assert_eq!(chunks[1].heading.as_deref(), Some("Caching > Redis"));
+        assert_eq!(chunks[1].heading.as_deref(), Some("Redis"));
         assert!(chunks[1].content.contains("Redis supports distributed caches."));
     }
 

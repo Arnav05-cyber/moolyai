@@ -306,7 +306,7 @@ export function LibraryView({
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".pdf,.docx,.txt,.md,.markdown,.pptx,.html,.htm,.xlsx,.csv"
+              accept=".pdf,.docx,.txt,.md,.markdown,.pptx,.html,.htm,.xlsx,.csv,.png,.jpg,.jpeg,.gif,.bmp,.tif,.tiff,.webp,.eml,.msg,.mp3,.wav,.m4a,.flac,.ogg,.aac,.mp4,.mov,.mkv,.webm,.avi,.m4v"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files) {
@@ -355,6 +355,11 @@ export function LibraryView({
               <option value="html">HTML</option>
               <option value="xlsx">XLSX</option>
               <option value="csv">CSV</option>
+              <option value="image">Image</option>
+              <option value="eml">EML</option>
+              <option value="msg">MSG</option>
+              <option value="audio">Audio</option>
+              <option value="video">Video</option>
             </select>
 
             <select

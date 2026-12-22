@@ -24,10 +24,14 @@ pub struct AppConfig {
     pub query_cache_ttl: Duration,
     pub retrieval_cache_capacity: u64,
     pub retrieval_cache_ttl: Duration,
+    pub response_cache_capacity: u64,
+    pub response_cache_ttl: Duration,
     pub db_max_connections: u32,
     pub db_acquire_timeout: Duration,
     pub backup_max_operations: usize,
     pub shell_timeout: Duration,
+    pub max_file_size_bytes: u64,
+    pub extraction_timeout: Duration,
     pub api_host: String,
     pub api_port: u16,
 }
@@ -90,10 +94,21 @@ impl AppConfig {
                 "RETRIEVAL_CACHE_TTL_SECS",
                 120u64,
             )?),
+            response_cache_capacity: parse_env("RESPONSE_CACHE_CAPACITY", 256u64)?,
+            response_cache_ttl: Duration::from_secs(parse_env(
+                "RESPONSE_CACHE_TTL_SECS",
+                900u64,
+            )?),
             db_max_connections: parse_env("DB_MAX_CONNECTIONS", 10u32)?.max(1),
             db_acquire_timeout: Duration::from_secs(parse_env("DB_ACQUIRE_TIMEOUT_SECS", 10u64)?),
             backup_max_operations: parse_env("BACKUP_MAX_OPERATIONS", 50usize)?.max(1),
             shell_timeout: Duration::from_secs(parse_env("SHELL_TIMEOUT_SECS", 60u64)?.max(1)),
+            max_file_size_bytes: parse_env("MAX_FILE_SIZE_MB", 50u64)?
+                .max(1)
+                .saturating_mul(1024 * 1024),
+            extraction_timeout: Duration::from_secs(
+                parse_env("EXTRACTION_TIMEOUT_SECS", 120u64)?.max(1),
+            ),
             api_host: env::var("API_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
             api_port: parse_env("API_PORT", 3001u16)?,
         })

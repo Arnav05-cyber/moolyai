@@ -1,7 +1,10 @@
 pub mod csv;
 pub mod docx;
+pub mod eml;
 pub mod html;
+pub mod image;
 pub mod markdown;
+pub mod media;
 pub mod pdf;
 pub mod pptx;
 pub mod txt;
@@ -20,6 +23,11 @@ pub enum SupportedFormat {
     Html,
     Xlsx,
     Csv,
+    Image,
+    Eml,
+    Msg,
+    Audio,
+    Video,
 }
 
 impl SupportedFormat {
@@ -39,6 +47,11 @@ impl SupportedFormat {
             "html" | "htm" => Some(Self::Html),
             "xlsx" => Some(Self::Xlsx),
             "csv" => Some(Self::Csv),
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tif" | "tiff" | "webp" => Some(Self::Image),
+            "eml" => Some(Self::Eml),
+            "msg" => Some(Self::Msg),
+            "mp3" | "wav" | "m4a" | "flac" | "ogg" | "aac" => Some(Self::Audio),
+            "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => Some(Self::Video),
             _ => None,
         }
     }
@@ -57,6 +70,11 @@ impl SupportedFormat {
             Self::Html => "html",
             Self::Xlsx => "xlsx",
             Self::Csv => "csv",
+            Self::Image => "image",
+            Self::Eml => "eml",
+            Self::Msg => "msg",
+            Self::Audio => "audio",
+            Self::Video => "video",
         }
     }
 }
@@ -155,6 +173,10 @@ pub fn extract_from_bytes(format: SupportedFormat, bytes: &[u8]) -> Result<Extra
         SupportedFormat::Html => html::extract(bytes),
         SupportedFormat::Xlsx => xlsx::extract(bytes),
         SupportedFormat::Csv => csv::extract(bytes),
+        SupportedFormat::Image => image::extract(bytes),
+        SupportedFormat::Eml => eml::extract_eml(bytes),
+        SupportedFormat::Msg => eml::extract_msg(bytes),
+        SupportedFormat::Audio | SupportedFormat::Video => media::extract(bytes, format),
     }
 }
 
@@ -221,7 +243,22 @@ mod tests {
         assert_eq!(SupportedFormat::from_path(Path::new(".hidden.txt")), None);
         assert_eq!(SupportedFormat::from_path(Path::new("draft.docx.tmp")), None);
         assert_eq!(SupportedFormat::from_path(Path::new("download.pdf.part")), None);
-        assert_eq!(SupportedFormat::from_path(Path::new("image.png")), None);
+        assert_eq!(
+            SupportedFormat::from_path(Path::new("image.png")),
+            Some(SupportedFormat::Image)
+        );
+        assert_eq!(
+            SupportedFormat::from_path(Path::new("mail.eml")),
+            Some(SupportedFormat::Eml)
+        );
+        assert_eq!(
+            SupportedFormat::from_path(Path::new("call.mp3")),
+            Some(SupportedFormat::Audio)
+        );
+        assert_eq!(
+            SupportedFormat::from_path(Path::new("demo.mp4")),
+            Some(SupportedFormat::Video)
+        );
     }
 
     #[test]

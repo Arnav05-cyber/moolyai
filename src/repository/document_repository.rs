@@ -5,27 +5,6 @@ use crate::models::document::{Document, DocumentSummary};
 
 const DOC_COLUMNS: &str = "id, file_name, file_path, file_hash, file_type, parser_version, status, last_error, page_count, created_at, updated_at";
 
-pub async fn insert_document(pool: &PgPool, document: &Document) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO documents
-         (id, file_name, file_path, file_hash, file_type, parser_version, status, last_error, page_count)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-    )
-    .bind(document.id)
-    .bind(&document.file_name)
-    .bind(&document.file_path)
-    .bind(&document.file_hash)
-    .bind(&document.file_type)
-    .bind(document.parser_version)
-    .bind(&document.status)
-    .bind(&document.last_error)
-    .bind(document.page_count)
-    .execute(pool)
-    .await?;
-
-    Ok(())
-}
-
 pub async fn get_document_by_id(id: &Uuid, pool: &PgPool) -> Result<Option<Document>, sqlx::Error> {
     let sql = format!("SELECT {} FROM documents WHERE id = $1", DOC_COLUMNS);
     let document = sqlx::query_as::<_, Document>(&sql)
@@ -78,6 +57,8 @@ pub async fn mark_document_processing(
              file_type = EXCLUDED.file_type,
              status = 'processing',
              last_error = NULL,
+             file_hash = NULL,
+             parser_version = NULL,
              updated_at = NOW()
          RETURNING id",
     )
@@ -92,6 +73,9 @@ pub async fn mark_document_processing(
 }
 
 /// Record a failed ingestion attempt so the Library table displays the error and offers Retry.
+///
+/// Any previously indexed chunks for the document are removed in the same transaction so
+/// stale content is never served by retrieval while a document is in `failed` state.
 pub async fn mark_document_failed(
     pool: &PgPool,
     file_name: &str,
@@ -99,8 +83,9 @@ pub async fn mark_document_failed(
     file_type: Option<&str>,
     error_message: &str,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let new_id = Uuid::new_v4();
-    sqlx::query(
+    let doc_id: Uuid = sqlx::query_scalar(
         "INSERT INTO documents (id, file_name, file_path, file_type, status, last_error, updated_at)
          VALUES ($1, $2, $3, $4, 'failed', $5, NOW())
          ON CONFLICT (file_path) DO UPDATE
@@ -108,16 +93,25 @@ pub async fn mark_document_failed(
              file_type = EXCLUDED.file_type,
              status = 'failed',
              last_error = EXCLUDED.last_error,
-             updated_at = NOW()",
+             file_hash = NULL,
+             parser_version = NULL,
+             updated_at = NOW()
+         RETURNING id",
     )
     .bind(new_id)
     .bind(file_name)
     .bind(file_path)
     .bind(file_type)
     .bind(error_message)
-    .execute(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    sqlx::query("DELETE FROM chunks WHERE document_id = $1")
+        .bind(doc_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
     Ok(())
 }
 
@@ -149,8 +143,14 @@ pub async fn update_document_location(
 }
 
 /// Delete a document, cascade-delete its chunks & vectors, AND prune any orphaned
-/// entries from `embedding_cache` that are no longer referenced by any remaining chunk.
-pub async fn delete_document_deep_by_id(id: &Uuid, pool: &PgPool) -> Result<(u64, u64), sqlx::Error> {
+/// entries from `embedding_cache` that belong to the same embedding model/dimension
+/// and are no longer referenced by any remaining chunk.
+pub async fn delete_document_deep_by_id(
+    id: &Uuid,
+    model_name: &str,
+    dimension: i32,
+    pool: &PgPool,
+) -> Result<(u64, u64), sqlx::Error> {
     let mut tx = pool.begin().await?;
 
     // Collect chunk content hashes before deleting the document.
@@ -175,11 +175,15 @@ pub async fn delete_document_deep_by_id(id: &Uuid, pool: &PgPool) -> Result<(u64
         pruned_cache = sqlx::query(
             "DELETE FROM embedding_cache ec
              WHERE ec.content_hash = ANY($1)
+               AND ec.model_name = $2
+               AND ec.dimension = $3
                AND NOT EXISTS (
                    SELECT 1 FROM chunks c WHERE c.content_hash = ec.content_hash
                )",
         )
         .bind(&hashes)
+        .bind(model_name)
+        .bind(dimension)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -189,18 +193,28 @@ pub async fn delete_document_deep_by_id(id: &Uuid, pool: &PgPool) -> Result<(u64
     Ok((deleted_docs, pruned_cache))
 }
 
-pub async fn delete_document_by_id(id: &Uuid, pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let (deleted, _) = delete_document_deep_by_id(id, pool).await?;
+pub async fn delete_document_by_id(
+    id: &Uuid,
+    model_name: &str,
+    dimension: i32,
+    pool: &PgPool,
+) -> Result<u64, sqlx::Error> {
+    let (deleted, _) = delete_document_deep_by_id(id, model_name, dimension, pool).await?;
     Ok(deleted)
 }
 
-pub async fn delete_document_by_path(path: &str, pool: &PgPool) -> Result<u64, sqlx::Error> {
+pub async fn delete_document_by_path(
+    path: &str,
+    model_name: &str,
+    dimension: i32,
+    pool: &PgPool,
+) -> Result<u64, sqlx::Error> {
     let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM documents WHERE file_path = $1")
         .bind(path)
         .fetch_optional(pool)
         .await?;
     match id {
-        Some(doc_id) => delete_document_by_id(&doc_id, pool).await,
+        Some(doc_id) => delete_document_by_id(&doc_id, model_name, dimension, pool).await,
         None => Ok(0),
     }
 }
@@ -208,6 +222,8 @@ pub async fn delete_document_by_path(path: &str, pool: &PgPool) -> Result<u64, s
 /// Delete all documents stored inside a directory prefix (used for subfolder deletion/rename).
 pub async fn delete_documents_by_path_prefix(
     prefix: &str,
+    model_name: &str,
+    dimension: i32,
     pool: &PgPool,
 ) -> Result<u64, sqlx::Error> {
     let trimmed = prefix.trim_end_matches('/');
@@ -220,7 +236,7 @@ pub async fn delete_documents_by_path_prefix(
 
     let mut total = 0u64;
     for id in ids {
-        total += delete_document_by_id(&id, pool).await?;
+        total += delete_document_by_id(&id, model_name, dimension, pool).await?;
     }
     Ok(total)
 }

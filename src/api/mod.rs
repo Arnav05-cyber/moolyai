@@ -93,6 +93,41 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/workspace/open", post(routes::open_watched_folder))
         .route("/api/eval/run", post(routes::run_rag_eval))
+        .route("/api/eval/history", get(routes::list_eval_runs))
+        .route("/api/eval/datasets", get(routes::list_eval_datasets))
+        .route("/api/cache/stats", get(routes::get_cache_stats))
+        .route("/api/cache/clear", post(routes::clear_cache))
+        .route("/api/workspace/status", get(routes::workspace_status))
+        .route(
+            "/api/workspace/cleanup",
+            post(routes::cleanup_workspace),
+        )
+        .route(
+            "/api/actions/templates",
+            get(routes::list_action_templates),
+        )
+        .route(
+            "/api/actions/templates/apply",
+            post(routes::apply_action_template),
+        )
+        .route("/api/actions/batch-patch", post(routes::apply_batch_patch))
+        .route(
+            "/api/actions/undo-session",
+            post(routes::undo_session_actions),
+        )
+        .route(
+            "/api/schedules",
+            get(routes::list_report_schedules).post(routes::create_report_schedule),
+        )
+        .route(
+            "/api/schedules/{id}",
+            axum::routing::patch(routes::update_report_schedule)
+                .delete(routes::delete_report_schedule),
+        )
+        .route(
+            "/api/schedules/{id}/run",
+            post(routes::run_report_schedule),
+        )
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

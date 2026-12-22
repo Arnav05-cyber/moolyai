@@ -18,7 +18,7 @@ function formatExcerptHeader(source: SourceItem): string {
 
 interface SourceRowProps {
   sources: SourceItem[];
-  onOpenDocument?: (fileName: string, documentId: string) => void;
+  onOpenDocument?: (source: SourceItem) => void;
 }
 
 export function SourceRow({ sources, onOpenDocument }: SourceRowProps) {
@@ -68,9 +68,7 @@ export function SourceRow({ sources, onOpenDocument }: SourceRowProps) {
               {onOpenDocument && (
                 <button
                   type="button"
-                  onClick={() =>
-                    onOpenDocument(activeSource.file_name, activeSource.document_id)
-                  }
+                  onClick={() => onOpenDocument(activeSource)}
                   className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--color-primary)] hover:bg-[var(--color-secondary-container)]"
                 >
                   <PanelRightOpen className="h-3 w-3" />

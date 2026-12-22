@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder};
 
 #[derive(sqlx::FromRow)]
 struct CachedEmbeddingRow {
@@ -8,10 +8,14 @@ struct CachedEmbeddingRow {
     embedding: pgvector::Vector,
 }
 
-/// Look up cached chunk embeddings in PostgreSQL for the given model and content hashes.
+/// Maximum number of rows bound into a single bulk INSERT statement.
+const UPSERT_BATCH_SIZE: usize = 500;
+
+/// Look up cached chunk embeddings in PostgreSQL for the given model, dimension, and content hashes.
 pub async fn get_cached_embeddings(
     pool: &PgPool,
     model_name: &str,
+    dimension: i32,
     hashes: &[String],
 ) -> Result<HashMap<String, Vec<f32>>, sqlx::Error> {
     if hashes.is_empty() {
@@ -21,9 +25,10 @@ pub async fn get_cached_embeddings(
     let rows = sqlx::query_as::<_, CachedEmbeddingRow>(
         "SELECT content_hash, embedding
          FROM embedding_cache
-         WHERE model_name = $1 AND content_hash = ANY($2)",
+         WHERE model_name = $1 AND dimension = $2 AND content_hash = ANY($3)",
     )
     .bind(model_name)
+    .bind(dimension)
     .bind(hashes)
     .fetch_all(pool)
     .await?;
@@ -36,31 +41,36 @@ pub async fn get_cached_embeddings(
 }
 
 /// Store newly computed chunk embeddings in PostgreSQL so future re-indexes reuse them.
+///
+/// Rows are written in bulk (chunked single-statement inserts) instead of one
+/// round trip per vector. `ON CONFLICT DO UPDATE` self-heals any stale vector
+/// stored under the same key.
 pub async fn upsert_cached_embeddings(
     pool: &PgPool,
     model_name: &str,
+    dimension: i32,
     entries: &[(String, Vec<f32>)],
 ) -> Result<(), sqlx::Error> {
     if entries.is_empty() {
         return Ok(());
     }
 
-    // Batch inside one transaction for low round-trip overhead.
-    let mut tx = pool.begin().await?;
-    for (hash, vector) in entries {
-        let vec = pgvector::Vector::from(vector.clone());
-        sqlx::query(
-            "INSERT INTO embedding_cache (content_hash, model_name, embedding)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (content_hash, model_name) DO NOTHING",
-        )
-        .bind(hash)
-        .bind(model_name)
-        .bind(vec)
-        .execute(&mut *tx)
-        .await?;
+    for batch in entries.chunks(UPSERT_BATCH_SIZE) {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "INSERT INTO embedding_cache (content_hash, model_name, dimension, embedding) ",
+        );
+        qb.push_values(batch, |mut row, (hash, vector)| {
+            row.push_bind(hash)
+                .push_bind(model_name)
+                .push_bind(dimension)
+                .push_bind(pgvector::Vector::from(vector.clone()));
+        });
+        qb.push(
+            " ON CONFLICT (content_hash, model_name, dimension) DO UPDATE \
+             SET embedding = EXCLUDED.embedding, created_at = NOW()",
+        );
+        qb.build().execute(pool).await?;
     }
-    tx.commit().await?;
 
     Ok(())
 }

@@ -26,6 +26,16 @@ pub trait ConfirmationHandler: Send + Sync {
 
 pub struct CliConfirmationHandler;
 
+/// Confirms actions programmatically for explicit HTTP API calls and unattended
+/// scheduled reports (which still create backups and record audit entries).
+pub struct AutoConfirmationHandler;
+
+impl ConfirmationHandler for AutoConfirmationHandler {
+    fn confirm<'a>(&'a self, _plan: &'a ActionPlan) -> BoxFuture<'a, bool> {
+        Box::pin(async move { true })
+    }
+}
+
 impl ConfirmationHandler for CliConfirmationHandler {
     fn confirm<'a>(&'a self, plan: &'a ActionPlan) -> BoxFuture<'a, bool> {
         Box::pin(async move {

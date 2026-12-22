@@ -20,6 +20,7 @@ pub struct RetrievedChunk {
     pub section_label: Option<String>,
     pub heading: Option<String>,
     pub vector_distance: Option<f64>,
+    #[allow(dead_code)]
     pub fts_rank: Option<f64>,
     pub rrf_score: f64,
 }
@@ -62,7 +63,8 @@ pub async fn hybrid_search_chunks(
                 ROW_NUMBER() OVER (ORDER BY c.embedding <=> $1 ASC) AS v_rank
             FROM chunks c
             JOIN documents d ON d.id = c.document_id
-            WHERE ($4::text IS NULL OR d.file_type = $4)
+            WHERE d.status = 'indexed'
+              AND ($4::text IS NULL OR d.file_type = $4)
               AND ($5::text IS NULL OR d.file_path LIKE $5 ESCAPE '\\')
               AND ($6::double precision IS NULL OR (c.embedding <=> $1) <= $6)
             ORDER BY c.embedding <=> $1 ASC
@@ -71,14 +73,24 @@ pub async fn hybrid_search_chunks(
         fts_hits AS (
             SELECT
                 c.id AS chunk_id,
-                ts_rank_cd(c.search_vector, websearch_to_tsquery('english', $2))::double precision AS fts_rank,
+                (
+                    ts_rank_cd(c.search_vector, websearch_to_tsquery('english', $2))
+                    + ts_rank_cd(c.search_vector, websearch_to_tsquery('simple', $2))
+                )::double precision AS fts_rank,
                 ROW_NUMBER() OVER (
-                    ORDER BY ts_rank_cd(c.search_vector, websearch_to_tsquery('english', $2)) DESC
+                    ORDER BY (
+                        ts_rank_cd(c.search_vector, websearch_to_tsquery('english', $2))
+                        + ts_rank_cd(c.search_vector, websearch_to_tsquery('simple', $2))
+                    ) DESC
                 ) AS f_rank
             FROM chunks c
             JOIN documents d ON d.id = c.document_id
             WHERE length(trim($2)) > 0
-              AND c.search_vector @@ websearch_to_tsquery('english', $2)
+              AND d.status = 'indexed'
+              AND (
+                  c.search_vector @@ websearch_to_tsquery('english', $2)
+                  OR c.search_vector @@ websearch_to_tsquery('simple', $2)
+              )
               AND ($4::text IS NULL OR d.file_type = $4)
               AND ($5::text IS NULL OR d.file_path LIKE $5 ESCAPE '\\')
             ORDER BY fts_rank DESC
@@ -109,6 +121,8 @@ pub async fn hybrid_search_chunks(
         FROM fused
         JOIN chunks c ON c.id = fused.chunk_id
         JOIN documents d ON d.id = c.document_id
+        WHERE d.status = 'indexed'
+          AND ($6::double precision IS NULL OR (c.embedding <=> $1) <= $6)
         ORDER BY fused.rrf_score DESC, fused.vector_distance ASC NULLS LAST
         LIMIT $3",
     )
@@ -172,40 +186,6 @@ pub fn compute_rrf_score(vector_rank: Option<usize>, fts_rank: Option<usize>, k:
     v + f
 }
 
-// Insert a new chunk
-pub async fn insert_chunk(pool: &PgPool, chunk: &Chunk) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO chunks
-         (id, document_id, chunk_index, content, content_hash, section_label, heading, embedding)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-    )
-    .bind(chunk.id)
-    .bind(chunk.document_id)
-    .bind(chunk.chunk_index)
-    .bind(&chunk.content)
-    .bind(&chunk.content_hash)
-    .bind(&chunk.section_label)
-    .bind(&chunk.heading)
-    .bind(&chunk.embedding)
-    .execute(pool)
-    .await?;
-
-    Ok(())
-}
-
-// Get a chunk using its ID
-pub async fn get_chunk_by_id(id: &Uuid, pool: &PgPool) -> Result<Option<Chunk>, sqlx::Error> {
-    let chunk = sqlx::query_as::<_, Chunk>(
-        "SELECT id, document_id, chunk_index, content, content_hash, section_label, heading, embedding
-         FROM chunks WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-
-    Ok(chunk)
-}
-
 // Get all chunks belonging to a document
 pub async fn get_chunks_by_document_id(
     id: &Uuid,
@@ -222,16 +202,6 @@ pub async fn get_chunks_by_document_id(
     .await?;
 
     Ok(chunks)
-}
-
-// Delete all chunks belonging to a document
-pub async fn delete_chunks_by_document_id(id: &Uuid, pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM chunks WHERE document_id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-
-    Ok(result.rows_affected())
 }
 
 pub async fn delete_chunks_by_document_id_tx(
