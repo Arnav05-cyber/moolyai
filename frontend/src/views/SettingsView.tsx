@@ -731,7 +731,7 @@ export function SettingsView({
               Retrieval
             </h2>
             <p className="mt-1 text-[13.5px] text-[var(--color-ink-muted)]">
-              Choose how many passages Folio retrieves per answer. Hybrid search, query expansion, and reranking stay on automatically.
+              Choose how many passages Folio retrieves per answer. Hybrid search, query expansion, and semantic reranking stay on automatically.
             </p>
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-outline-variant)] pt-4">

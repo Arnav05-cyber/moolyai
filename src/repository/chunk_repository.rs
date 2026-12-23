@@ -115,7 +115,7 @@ pub async fn hybrid_search_chunks(
             c.content,
             c.section_label,
             c.heading,
-            fused.vector_distance,
+            COALESCE(fused.vector_distance, (c.embedding <=> $1)) AS vector_distance,
             fused.fts_rank,
             fused.rrf_score
         FROM fused
@@ -137,6 +137,41 @@ pub async fn hybrid_search_chunks(
     .await?;
 
     Ok(results)
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct SemanticScoreRow {
+    chunk_id: Uuid,
+    semantic_score: f64,
+}
+
+/// Compute cosine similarity between a query embedding and the stored embeddings
+/// for the requested chunks. Used by the semantic reranker for candidates whose
+/// score is not yet in the score cache.
+pub async fn semantic_scores_for_chunks(
+    pool: &PgPool,
+    query_embedding: &[f32],
+    chunk_ids: &[Uuid],
+) -> Result<HashMap<Uuid, f64>, sqlx::Error> {
+    if chunk_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let query_vector = pgvector::Vector::from(query_embedding.to_vec());
+    let rows = sqlx::query_as::<_, SemanticScoreRow>(
+        "SELECT id AS chunk_id,
+                (1.0 - (embedding <=> $1))::double precision AS semantic_score
+         FROM chunks
+         WHERE id = ANY($2)",
+    )
+    .bind(query_vector)
+    .bind(chunk_ids)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.chunk_id, row.semantic_score.clamp(-1.0, 1.0)))
+        .collect())
 }
 
 /// Apply a soft per-document diversity cap so one long file does not crowd out

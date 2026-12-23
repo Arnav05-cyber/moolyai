@@ -60,7 +60,7 @@ pub struct RuntimeSettings {
     /// Expand queries with keyword variants and fuse results via RRF.
     #[serde(default = "default_true")]
     pub query_expansion_enabled: bool,
-    /// Apply a lightweight lexical-overlap reranker after RRF fusion.
+    /// Rerank RRF-fused candidates by cached query-to-chunk semantic similarity.
     #[serde(default = "default_true")]
     pub rerank_enabled: bool,
     #[serde(default = "default_rrf_k")]

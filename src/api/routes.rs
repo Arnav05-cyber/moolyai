@@ -1267,7 +1267,7 @@ fn tuning_feedback(summary: &eval::EvalSummary, settings: &crate::runtime::Runti
             tips.push("Hit rate below 80%: enable query expansion to broaden keyword recall.".to_string());
         }
         if !settings.rerank_enabled {
-            tips.push("Hit rate below 80%: enable lexical reranking to promote overlapping chunks.".to_string());
+            tips.push("Hit rate below 80%: enable semantic reranking to promote chunks with closer embedding similarity.".to_string());
         }
         if settings.retrieval_top_k < 8 {
             tips.push(format!(

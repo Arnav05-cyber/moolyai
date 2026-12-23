@@ -143,6 +143,7 @@ struct UsageSummaryRow {
 pub struct RagCache {
     query_embeddings: Cache<(String, String), Vec<f32>>,
     retrievals: Cache<String, Vec<RetrievedChunk>>,
+    rerank_scores: Cache<String, f64>,
     responses: Cache<String, CachedChatResponse>,
     rewrites: Cache<String, CachedRewrite>,
     /// Per-response-key locks used to coalesce concurrent identical requests
@@ -178,6 +179,10 @@ impl RagCache {
             retrievals: Cache::builder()
                 .max_capacity(retrieval_capacity)
                 .time_to_live(retrieval_ttl)
+                .build(),
+            rerank_scores: Cache::builder()
+                .max_capacity(retrieval_capacity.saturating_mul(16).max(256))
+                .time_to_live(query_ttl)
                 .build(),
             responses: Cache::builder()
                 .max_capacity(response_capacity.max(1))
@@ -261,6 +266,7 @@ impl RagCache {
                 if persisted > self.corpus_version() {
                     self.corpus_version.store(persisted, Ordering::Release);
                     self.retrievals.invalidate_all();
+                    self.rerank_scores.invalidate_all();
                     self.responses.invalidate_all();
                     return true;
                 }
@@ -319,6 +325,7 @@ impl RagCache {
 
     pub fn invalidate_retrieval(&self) {
         let version = self.corpus_version.fetch_add(1, Ordering::Release) + 1;
+        self.rerank_scores.invalidate_all();
         self.persist_corpus_version(version);
     }
 
@@ -514,6 +521,33 @@ impl RagCache {
         if let Err(e) = result {
             warn!(error = %e, "Failed to persist retrieval result to PostgreSQL cache");
         }
+    }
+
+    /// Cache key for a semantic rerank score, scoped to the embedding model,
+    /// dimension, normalized query, chunk id, and current corpus version.
+    pub fn rerank_score_key(
+        &self,
+        model: &str,
+        dim: usize,
+        query: &str,
+        chunk_id: Uuid,
+    ) -> String {
+        sha256_hex(&format!(
+            "rs|v={}|m={}|d={}|c={}|q={}",
+            self.corpus_version(),
+            model,
+            dim,
+            chunk_id,
+            normalize_cache_key(query)
+        ))
+    }
+
+    pub async fn get_rerank_score(&self, key: &str) -> Option<f64> {
+        self.rerank_scores.get(key).await
+    }
+
+    pub async fn insert_rerank_score(&self, key: String, score: f64) {
+        self.rerank_scores.insert(key, score).await;
     }
 
     pub fn rewrite_key(&self, model: &str, question: &str, history_digest: &str) -> String {
@@ -970,6 +1004,7 @@ impl RagCache {
     pub async fn clear_all(&self) {
         self.query_embeddings.invalidate_all();
         self.retrievals.invalidate_all();
+        self.rerank_scores.invalidate_all();
         self.responses.invalidate_all();
         self.rewrites.invalidate_all();
         self.clear_persistent_caches().await;
@@ -1178,6 +1213,36 @@ mod tests {
             Some(vec![1.0, 2.0])
         );
         assert_eq!(cache.get_query_embedding("emb", 3072, "eva").await, None);
+    }
+
+    #[tokio::test]
+    async fn rerank_score_cache_is_versioned_normalized_and_cleared() {
+        let cache = new_cache();
+        let chunk_id = Uuid::new_v4();
+        let key = cache.rerank_score_key("emb", 1536, "What is   EVA?", chunk_id);
+        let normalized = cache.rerank_score_key("emb", 1536, "what is eva?", chunk_id);
+        assert_eq!(key, normalized);
+        assert_ne!(
+            key,
+            cache.rerank_score_key("emb", 1536, "what is eva?", Uuid::new_v4())
+        );
+        assert_ne!(
+            key,
+            cache.rerank_score_key("emb", 3072, "what is eva?", chunk_id)
+        );
+
+        assert_eq!(cache.get_rerank_score(&key).await, None);
+        cache.insert_rerank_score(key.clone(), 0.82).await;
+        assert_eq!(cache.get_rerank_score(&key).await, Some(0.82));
+
+        cache.invalidate_retrieval();
+        let key_after = cache.rerank_score_key("emb", 1536, "what is eva?", chunk_id);
+        assert_ne!(key, key_after);
+        assert_eq!(cache.get_rerank_score(&key_after).await, None);
+
+        cache.insert_rerank_score(key_after.clone(), 0.77).await;
+        cache.clear_all().await;
+        assert_eq!(cache.get_rerank_score(&key_after).await, None);
     }
 
     #[tokio::test]

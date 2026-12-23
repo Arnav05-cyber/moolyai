@@ -57,7 +57,7 @@ This document records all work completed on the Folio project (Rust/Axum backend
 - Added `RetrievalTuning` in `src/services/rag_service.rs`:
   - Query expansion (`expand_query_keywords`): keyword-oriented variant fused with the main query.
   - Reciprocal Rank Fusion (RRF) with configurable `rrf_k`.
-  - Lexical-overlap reranking toggle.
+  - Reranking toggle (initially lexical-overlap, later replaced by semantic reranking in medium-term #2).
   - Per-document chunk cap (`max_chunks_per_doc`) for result diversification.
 - Tuning persisted in `RuntimeSettings` and exposed in `SettingsResponse` / `UpdateSettingsRequest`.
 - Evaluation harness extended:
@@ -299,6 +299,31 @@ Committed and pushed to `main`:
   - Added `info` logs for Postgres L2 query-embedding/retrieval hits.
 - Tests: full `cargo test` with `FOLIO_TEST_DATABASE_URL` -> **35 passed, 0 failed**.
 
+## Medium-Term #2: True Semantic Reranking
+
+- **Design:** replaced the lexical-overlap reranker with embedding-similarity reranking. `retrieve()` computes/reuses the main query embedding, retrieves hybrid RRF candidates, optionally fuses query-expansion candidates, then resolves query-to-chunk cosine similarity from stored `chunks.embedding` and blends normalized RRF (30%) with normalized semantic similarity (70%) (`SEMANTIC_RERANK_WEIGHT = 0.70`, `SEMANTIC_RERANK_VERSION = "semantic-v1"`).
+- **Candidate coverage:** hybrid search now fills `vector_distance` with `(c.embedding <=> query_vector)` for FTS-only candidates too (dense hits already have it), so every semantically scoreable candidate has a fallback signal.
+- **Score cache:** `RagCache::rerank_scores` (Moka) caches per-`(corpus_version, embedding model, dimension, chunk_id, normalized query)` scores via `rerank_score_key`; misses are batch-fetched by `chunk_repository::semantic_scores_for_chunks` and written back. Invalidated on `invalidate_retrieval()`, corpus-version sync, and `clear_all()`.
+- **Cache integration:** tuning signature includes `rk=semantic-v1`, so old lexical-ranked retrieval/response cache entries are never reused. Toggling `rerank_enabled` still bumps `corpus_version` and clears retrieval + rerank caches; when off, retrieval skips semantic scoring and logs `rr=false`.
+- **Observability:** `INFO Semantic rerank applied` log includes candidate count, scored count, `score_cache_hits`, and `score_cache_misses`; DB lookup failures warn and fall back to candidate `vector_distance`.
+- **Settings/UI sync:** `RuntimeSettings` doc, eval feedback tip (`routes.rs`), and Settings retrieval copy updated to describe semantic reranking; no new API fields/controls were needed because `rerank_enabled` is the existing toggle.
+- **Tests:** added `semantic_rerank_prefers_higher_semantic_similarity`, `semantic_rerank_uses_explicit_score_map_and_rrf_tiebreak`, `semantic_rerank_is_deterministic_without_semantic_signal`, and `cache::tests::rerank_score_cache_is_versioned_normalized_and_cleared`.
+- **Verification:** `cargo check --all-targets` clean; full `cargo test` with `FOLIO_TEST_DATABASE_URL` -> **39 passed, 0 failed**; `npm run build` succeeded.
+- **Live verified** against 5 indexed DSP/business lecture documents via `/api/eval/run` inline cases (hit_rate=1.0, MRR=1.0, nDCG=1.0 on all runs):
+  - fresh run: `Semantic rerank applied ... candidates=23 scored=23 score_cache_hits=0 score_cache_misses=23` and `tuning=...|rk=semantic-v1`.
+  - same queries with `top_k=6` (bypasses retrieval cache): score cache fully warm -> `candidates=23 ... score_cache_hits=23 score_cache_misses=0` (20/20 and 22/22 for other queries).
+  - repeat with `top_k=5`: `Retrieval cache hit ... hits=5`.
+  - `PATCH /api/settings {"rerank_enabled": false}` bumped `corpus_version` `20 -> 21`, logged `rr=false` and no semantic-rerank line; re-enabling bumped `21 -> 22` and reran rerank with `score_cache_hits=0` (score cache cleared by invalidation).
+
 ## Deferred
 
-All medium-term #1 cache items (including the optional persistence, single-flight, and logging follow-ups) are now implemented. Remaining medium-term roadmap items (#2-#10) are left for a future planning/discussion cycle.
+Medium-term #1 (persistent cache, budgets, and all follow-ups) and #2 (true semantic reranking with cached scores) are complete. Remaining medium-term roadmap:
+
+- #3 OCR-grade PDF ingestion
+- #4 Streaming chat + cancellation
+- #5 Persistent ingestion job queue
+- #6 Auth / multi-user / security
+- #7 Observability / resilience
+- #8 CI/CD + integration tests
+- #9 Frontend performance / deeper knowledge UX
+- #10 Evaluation / tuning maturity
