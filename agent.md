@@ -271,6 +271,13 @@ Committed and pushed to `main`:
 - Math: both system prompts request `$...$` / `$$...$$`; frontend normalizes `\(...\)` / `\[...\]` delimiters before remark-math/KaTeX in chat answers and document preview.
 - Verified: `cargo check --all-targets` clean; `cargo test` **33 passed**; `npm run build` succeeded.
 
+## Cache Hit Fix (Standalone Questions in a Thread)
+
+- Root cause of 0% response cache hit rate: `response_key` always included a digest of the full conversation history, so asking the same standalone question at a later turn in the same thread produced a new key (and short questions also triggered history-based query rewriting because `looks_like_followup` treated `<= 5` words as follow-ups).
+- `looks_like_followup` now only auto-treats `<= 2` word fragments plus explicit follow-up markers as context-dependent; "what is sampling"/"what is aliasing" are standalone.
+- Both `answer_with_actions` and `answer_rag_only` now use `is_context_dependent(question, history)`: only context-dependent turns include conversation history in the cache key, prompt, and query rewrite. Standalone questions use `no-history` in the cache key and omit history from the prompt.
+- Live verified: same question with two different histories returned first `cached=false`, second `cached=true` with identical tokens/answer; cache stats went `response_misses=1, response_hits=1, response_hit_rate=0.5`. All 33 tests pass.
+
 ## Deferred
 
 Medium-term roadmap items were intentionally not implemented in this pass; they are left for a future planning/discussion cycle.

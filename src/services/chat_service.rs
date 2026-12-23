@@ -264,7 +264,12 @@ impl ChatService {
         let mut budget_warning: Option<String> = None;
         let cache_enabled = self.response_cache_enabled().await;
         let cacheable_turn = cache_enabled && !looks_like_mutating_request(question);
-        let history_digest = history_digest(history);
+        let context_dependent = is_context_dependent(question, history);
+        let history_digest = if context_dependent {
+            history_digest(history)
+        } else {
+            "no-history".to_string()
+        };
         let tuning_signature = self.rag_service.current_tuning().signature();
         let prompt_signature = format!("{}|{}", PROMPT_VERSION, tuning_signature);
         let response_key = if cacheable_turn {
@@ -313,7 +318,7 @@ impl ChatService {
         budget_warning = preflight_warning;
 
         let (effective_query, retrieved) = if used_rag {
-            let search_query = if !history.is_empty() && looks_like_followup(question) {
+            let search_query = if context_dependent {
                 self.rewrite_query_with(&model, question, history).await
             } else {
                 question.to_string()
@@ -336,7 +341,7 @@ impl ChatService {
             "<retrieved_context>\nNo document excerpts were pre-loaded for this message. Call search_knowledge_base, list_workspace_files, or read_document if you need information from the user's files.\n</retrieved_context>".to_string()
         };
 
-        let history_block = if history.is_empty() {
+        let history_block = if !context_dependent || history.is_empty() {
             String::new()
         } else {
             format!(
@@ -512,7 +517,12 @@ impl ChatService {
             .to_string();
         let mut budget_warning: Option<String> = None;
         let cache_enabled = self.response_cache_enabled().await;
-        let history_digest = history_digest(history);
+        let context_dependent = is_context_dependent(question, history);
+        let history_digest = if context_dependent {
+            history_digest(history)
+        } else {
+            "no-history".to_string()
+        };
         let tuning_signature = self.rag_service.current_tuning().signature();
         let prompt_signature = format!("{}|{}", PROMPT_VERSION, tuning_signature);
         let response_key = if cache_enabled {
@@ -561,7 +571,7 @@ impl ChatService {
         budget_warning = preflight_warning;
 
         let (effective_query, sources) = if used_rag {
-            let search_query = if !history.is_empty() && looks_like_followup(question) {
+            let search_query = if context_dependent {
                 self.rewrite_query_with(&model, question, history).await
             } else {
                 question.to_string()
@@ -583,7 +593,7 @@ impl ChatService {
             "<retrieved_context>\nRetrieval skipped for conversational message.\n</retrieved_context>".to_string()
         };
 
-        let history_block = if history.is_empty() {
+        let history_block = if !context_dependent || history.is_empty() {
             String::new()
         } else {
             format!(
@@ -710,6 +720,14 @@ fn history_digest(history: &ConversationHistory) -> String {
         return "no-history".to_string();
     }
     sha256_hex(&normalize_cache_key(&history.format_recent(6)))
+}
+
+/// A question only needs prior conversation context (and therefore a
+/// history-specific cache key / prompt) when it looks like a follow-up.
+/// Standalone questions are cached by their own normalized text so asking
+/// the same question again in a thread or across threads hits the cache.
+fn is_context_dependent(question: &str, history: &ConversationHistory) -> bool {
+    !history.is_empty() && looks_like_followup(question)
 }
 
 /// Conservative detector for turns that may invoke mutating workspace tools.
@@ -923,7 +941,9 @@ pub fn looks_like_followup(question: &str) -> bool {
     let lower = question.trim().to_lowercase();
     let word_count = lower.split_whitespace().count();
 
-    if word_count <= 5 {
+    // Very short fragments ("why?", "and?") usually depend on the previous turn,
+    // but short standalone questions ("what is sampling", 3 words) do not.
+    if word_count <= 2 {
         return true;
     }
 
@@ -1043,6 +1063,11 @@ mod tests {
         assert!(!looks_like_followup(
             "Summarize all findings about distributed caching mechanisms in lecture notes"
         ));
+        // Short but standalone questions must not be treated as follow-ups, otherwise
+        // they get history-dependent cache keys and repeated asks miss the cache.
+        assert!(!looks_like_followup("what is sampling"));
+        assert!(!looks_like_followup("what is aliasing"));
+        assert!(!looks_like_followup("what is the RRF constant?"));
 
         let mut history = ConversationHistory::new(2);
         history.push("q1".to_string(), "a1".to_string());
@@ -1052,5 +1077,12 @@ mod tests {
         assert!(!formatted.contains("q1"));
         assert!(formatted.contains("q2"));
         assert!(formatted.contains("q3"));
+
+        assert!(!is_context_dependent("what is sampling", &history));
+        assert!(is_context_dependent("Explain that again", &history));
+        assert!(!is_context_dependent(
+            "what is sampling",
+            &ConversationHistory::new(0)
+        ));
     }
 }
