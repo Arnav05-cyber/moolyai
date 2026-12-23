@@ -1604,7 +1604,7 @@ export function SettingsView({
               <h2 className="text-[15px] font-semibold text-[var(--color-ink)]">Data</h2>
             </div>
             <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--color-ink-muted)]">
-              Your documents stay on this machine and are indexed locally in PostgreSQL. Supported formats now include PDF, DOCX, PPTX, XLSX, CSV, HTML, Markdown, text, images (OCR when Tesseract is available), emails (.eml/.msg), and audio/video metadata with sidecar transcripts.
+              Your documents stay on this machine and are indexed locally in PostgreSQL. Supported formats now include PDF, DOCX, PPTX, XLSX, CSV, HTML, Markdown, text, scanned PDFs and images (OCR via Tesseract when available), emails (.eml/.msg), and audio/video metadata with sidecar transcripts.
             </p>
             <div className="mt-5 flex items-center justify-between border-t border-[var(--color-outline-variant)] pt-4">
               <span className="text-[13.5px] text-[var(--color-ink-muted)]">

@@ -40,6 +40,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 futures-util = "0.3"
 lopdf = "0.34"
+hayro = "0.10"
 schemars = "1"
 similar = "3"
 rust_xlsxwriter = "0.106"

@@ -5,6 +5,7 @@ pub mod html;
 pub mod image;
 pub mod markdown;
 pub mod media;
+pub(crate) mod ocr;
 pub mod pdf;
 pub mod pptx;
 pub mod txt;

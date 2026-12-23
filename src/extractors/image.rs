@@ -1,10 +1,6 @@
-use std::fs;
-use std::process::Command;
-
 use anyhow::Result;
-use uuid::Uuid;
 
-use super::{ContentBlock, DocumentSection, ExtractedDocument, SupportedFormat};
+use super::{ocr, ContentBlock, DocumentSection, ExtractedDocument, SupportedFormat};
 
 /// Extract image text using Tesseract when installed, otherwise fall back to
 /// image metadata so the image is still discoverable by filename/type.
@@ -12,7 +8,7 @@ pub fn extract(bytes: &[u8]) -> Result<ExtractedDocument> {
     let (w, h, fmt) = image_dimensions(bytes);
     let mut sections = Vec::new();
 
-    if let Some(text) = try_tesseract(bytes) {
+    if let Some(text) = ocr::ocr_image_bytes(bytes, "img") {
         let cleaned: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         if !cleaned.is_empty() {
             sections.push(DocumentSection::new(
@@ -32,7 +28,7 @@ pub fn extract(bytes: &[u8]) -> Result<ExtractedDocument> {
             Some("Image Metadata".to_string()),
             Some(1),
             vec![ContentBlock::Paragraph(format!(
-                "Image file ({}){}. No OCR text was extracted. Add a sidecar text file (same name with .txt) or install Tesseract OCR for searchable text.",
+                "Image file ({}){}. No OCR text was extracted. Add a sidecar text file (same name with .txt), install Tesseract OCR, or set TESSERACT_BIN for searchable text.",
                 fmt, dims
             ))],
         ));
@@ -43,26 +39,6 @@ pub fn extract(bytes: &[u8]) -> Result<ExtractedDocument> {
         title: None,
         sections,
     })
-}
-
-fn try_tesseract(bytes: &[u8]) -> Option<String> {
-    let tmp = std::env::temp_dir().join(format!("folio_ocr_{}.img", Uuid::new_v4()));
-    if fs::write(&tmp, bytes).is_err() {
-        return None;
-    }
-    let output = Command::new("tesseract")
-        .arg(&tmp)
-        .arg("stdout")
-        .arg("--psm")
-        .arg("3")
-        .output();
-    let _ = fs::remove_file(&tmp);
-    let out = output.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
 }
 
 fn image_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>, &'static str) {

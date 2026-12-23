@@ -315,11 +315,27 @@ Committed and pushed to `main`:
   - repeat with `top_k=5`: `Retrieval cache hit ... hits=5`.
   - `PATCH /api/settings {"rerank_enabled": false}` bumped `corpus_version` `20 -> 21`, logged `rr=false` and no semantic-rerank line; re-enabling bumped `21 -> 22` and reran rerank with `score_cache_hits=0` (score cache cleared by invalidation).
 
+## Medium-Term #3: OCR-Grade PDF Ingestion
+
+- **Design:** PDF extraction now detects sparse/no-text pages and falls back to rendering those pages and OCR-ing them, while normal text pages keep the embedded text layer untouched. Pages with fewer than `OCR_MIN_PDF_TEXT_CHARS` non-whitespace characters (default 40) are considered sparse.
+- **Pure-Rust rasterizer + shared OCR helper:** added `hayro` for CPU PDF page rendering to PNG (`OCR_PDF_RENDER_SCALE`, default 2.0, clamped to 0.5–4.0 and capped at 2600px / 6M pixels) and extracted Tesseract invocation into `src/extractors/ocr.rs`, shared by image and PDF extractors. The helper:
+  - supports `TESSERACT_BIN` (custom binary path), `OCR_LANGUAGE`, and `OCR_TIMEOUT_SECS` (default 30s, clamped 1–600s);
+  - runs `tesseract <input> stdout --psm 3 [-l <lang>]` with stdout/stderr redirected to temp files to avoid pipe deadlocks, polls with timeout + kill, cleans up temp files, and trims output;
+  - probes `tesseract --version` lazily only when a sparse page needs OCR, so normal PDFs do not spawn a process or rasterize.
+- **Page labels & citations:** OCR output is fed through the same `text_to_blocks` heading/list/paragraph heuristics and keeps 1-based `Page N` labels/indexes, preserving order even if a scanned page fails OCR and is skipped. Normalization and chunking tests confirm `section_label`/citation context is preserved (`[Page 1]`).
+- **Graceful fallback:** if Tesseract is unavailable or OCR fails, sparse pages keep their embedded text when present; punctuation-only OCR noise is ignored; if an empty/scanned PDF still has no extractable text, ingestion fails with an explicit install/`TESSERACT_BIN`/`OCR_ENABLED` hint instead of crashing. Image OCR now uses the shared helper and updated metadata message.
+- **Config/UI sync:** bumped default `PARSER_VERSION` 2 -> 3 so existing documents can be re-evaluated under the new parser. New OCR knobs are env-configured (`OCR_ENABLED`, `OCR_MIN_PDF_TEXT_CHARS`, `OCR_PDF_RENDER_SCALE`, `OCR_TIMEOUT_SECS`, `OCR_LANGUAGE`, `TESSERACT_BIN`); Settings Data copy now mentions scanned PDFs and images via Tesseract. No new runtime settings/API fields were needed.
+- **Tests:** 10 new extractor tests covering embedded-text PDFs skipping OCR, empty scanned pages being rendered/OCRed, image-only PDF rendering via an image XObject, mixed PDFs OCR-ing only sparse pages, sparse text replacement, page-label preservation when a page is skipped, punctuation-only OCR rejection, disabled/unavailable OCR behavior, OCR labels flowing through normalize/chunk, render-scale clamping, and fake Tesseract command success/failure + missing binary handling.
+- **Verification:** `cargo check --all-targets` clean; full `cargo test` with `FOLIO_TEST_DATABASE_URL` -> **55 passed, 0 failed**; `npm run build` succeeded.
+- **Live verified** (no real Tesseract installed locally; used a temporary fake `TESSERACT_BIN` and an empty-page PDF probe):
+  - uploaded scanned PDF while a fake Tesseract was configured: log showed `PDF OCR fallback recovered page text pages=1 ocr_pages=1`, document indexed with 1 chunk, `section_label=Page 1`, content prefixed `[Page 1]` and containing the OCR text;
+  - with the real backend (no Tesseract), uploading the same scanned PDF failed gracefully with `No extractable text found in PDF (OCR fallback is unavailable; install Tesseract or set TESSERACT_BIN)` and the failed document was cleaned up;
+  - probe document/file removed; existing 5 documents (141 chunks) re-indexed under parser v3, with a temporary fake-OCR page restored by re-uploading the original PDF and verified to contain no fake OCR text.
+
 ## Deferred
 
-Medium-term #1 (persistent cache, budgets, and all follow-ups) and #2 (true semantic reranking with cached scores) are complete. Remaining medium-term roadmap:
+Medium-term #1 (persistent cache, budgets, and all follow-ups), #2 (true semantic reranking with cached scores), and #3 (OCR-grade PDF ingestion) are complete. Remaining medium-term roadmap:
 
-- #3 OCR-grade PDF ingestion
 - #4 Streaming chat + cancellation
 - #5 Persistent ingestion job queue
 - #6 Auth / multi-user / security

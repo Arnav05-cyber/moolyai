@@ -82,7 +82,7 @@ impl AppConfig {
             chunk_overlap,
             embedding_batch_size: parse_env("EMBEDDING_BATCH_SIZE", 64usize)?.max(1),
             embedding_max_retries: parse_env("EMBEDDING_MAX_RETRIES", 3usize)?,
-            parser_version: parse_env("PARSER_VERSION", 2i32)?,
+            parser_version: parse_env("PARSER_VERSION", 3i32)?,
             retrieval_top_k: parse_env("RETRIEVAL_TOP_K", 5i64)?.max(1),
             retrieval_candidates: parse_env("RETRIEVAL_CANDIDATES", 20i64)?.max(5),
             max_chunks_per_doc: parse_env("MAX_CHUNKS_PER_DOC", 2usize)?.max(1),
