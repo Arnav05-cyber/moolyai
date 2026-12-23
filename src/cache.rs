@@ -8,7 +8,7 @@ use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::repository::chunk_repository::RetrievedChunk;
@@ -373,6 +373,7 @@ impl RagCache {
             return None;
         }
         self.query_embeddings.insert(key, vec.clone()).await;
+        info!(model, dim, "Query embedding cache hit (Postgres L2)");
         Some(vec)
     }
 
@@ -479,6 +480,7 @@ impl RagCache {
             }
         };
         self.retrievals.insert(key.to_string(), chunks.clone()).await;
+        info!(hits = chunks.len(), "Retrieval cache hit (Postgres L2)");
         Some(chunks)
     }
 

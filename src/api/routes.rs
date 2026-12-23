@@ -601,12 +601,42 @@ pub async fn get_settings(
     }))
 }
 
+/// Snapshot of the settings that affect retrieval/response cache contents.
+/// Budget, model, top_k, cache-toggle and auto-index edits are already part of
+/// cache keys (or don't affect cached answers), so they must not invalidate.
+#[derive(Debug, Clone, Copy)]
+struct TuningFingerprint {
+    query_expansion_enabled: bool,
+    rerank_enabled: bool,
+    rrf_k: f64,
+    max_chunks_per_doc: usize,
+}
+
+impl TuningFingerprint {
+    fn from_settings(settings: &crate::runtime::RuntimeSettings) -> Self {
+        Self {
+            query_expansion_enabled: settings.query_expansion_enabled,
+            rerank_enabled: settings.rerank_enabled,
+            rrf_k: settings.rrf_k,
+            max_chunks_per_doc: settings.max_chunks_per_doc,
+        }
+    }
+
+    fn differs(&self, other: &Self) -> bool {
+        self.query_expansion_enabled != other.query_expansion_enabled
+            || self.rerank_enabled != other.rerank_enabled
+            || (self.rrf_k - other.rrf_k).abs() > f64::EPSILON
+            || self.max_chunks_per_doc != other.max_chunks_per_doc
+    }
+}
+
 pub async fn update_settings(
     State(state): State<AppState>,
     Json(req): Json<UpdateSettingsRequest>,
 ) -> Result<Json<SettingsResponseDto>, ApiError> {
     {
         let mut settings = state.runtime.settings.write().await;
+        let prior_tuning = TuningFingerprint::from_settings(&settings);
         if let Some(model) = req.completion_model {
             let trimmed = model.trim();
             if trimmed.is_empty() {
@@ -657,17 +687,6 @@ pub async fn update_settings(
                 settings.budget_enforcement = normalized;
             }
         }
-        let (
-            prior_query_expansion,
-            prior_rerank,
-            prior_rrf_k,
-            prior_max_chunks_per_doc,
-        ) = (
-            settings.query_expansion_enabled,
-            settings.rerank_enabled,
-            settings.rrf_k,
-            settings.max_chunks_per_doc,
-        );
         state.rag_service.update_tuning(RetrievalTuning {
             query_expansion_enabled: settings.query_expansion_enabled,
             rerank_enabled: settings.rerank_enabled,
@@ -677,10 +696,7 @@ pub async fn update_settings(
         // Only invalidate retrieval/response caches when retrieval tuning actually
         // changed. Budget, cache-toggle, model, top_k and auto-index edits are
         // already part of cache keys (or don't affect cached content).
-        let tuning_changed = prior_query_expansion != settings.query_expansion_enabled
-            || prior_rerank != settings.rerank_enabled
-            || (prior_rrf_k - settings.rrf_k).abs() > f64::EPSILON
-            || prior_max_chunks_per_doc != settings.max_chunks_per_doc;
+        let tuning_changed = prior_tuning.differs(&TuningFingerprint::from_settings(&settings));
         if tuning_changed {
             state.rag_service.cache().invalidate_retrieval();
         }
@@ -1655,4 +1671,48 @@ pub async fn open_watched_folder(
         status: "opened",
         message: format!("Opened {}", os_path),
     }))
+}
+
+#[cfg(test)]
+mod settings_cache_tests {
+    use super::TuningFingerprint;
+    use crate::runtime::RuntimeSettings;
+
+    fn settings() -> RuntimeSettings {
+        serde_json::from_value(serde_json::json!({
+            "watched_folder": "C:/assistant",
+            "completion_model": "test-model",
+            "retrieval_top_k": 5
+        }))
+        .expect("runtime settings")
+    }
+
+    #[test]
+    fn tuning_fingerprint_detects_only_retrieval_tuning_changes() {
+        let mut changed_non_tuning = settings();
+        let base = TuningFingerprint::from_settings(&changed_non_tuning);
+        changed_non_tuning.daily_token_budget = 999_999;
+        changed_non_tuning.monthly_cost_budget_usd = 12.5;
+        changed_non_tuning.retrieval_top_k = 9;
+        changed_non_tuning.completion_model = "other-model".to_string();
+        changed_non_tuning.auto_index = false;
+        changed_non_tuning.response_cache_enabled = false;
+        assert!(!base.differs(&TuningFingerprint::from_settings(&changed_non_tuning)));
+
+        let mut max_per_doc = settings();
+        max_per_doc.max_chunks_per_doc += 1;
+        assert!(base.differs(&TuningFingerprint::from_settings(&max_per_doc)));
+
+        let mut query_expansion = settings();
+        query_expansion.query_expansion_enabled = !query_expansion.query_expansion_enabled;
+        assert!(base.differs(&TuningFingerprint::from_settings(&query_expansion)));
+
+        let mut rerank = settings();
+        rerank.rerank_enabled = !rerank.rerank_enabled;
+        assert!(base.differs(&TuningFingerprint::from_settings(&rerank)));
+
+        let mut rrf = settings();
+        rrf.rrf_k += 1.0;
+        assert!(base.differs(&TuningFingerprint::from_settings(&rrf)));
+    }
 }

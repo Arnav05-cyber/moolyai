@@ -288,6 +288,17 @@ Committed and pushed to `main`:
 - **Tests:** 34 passed (`cargo test`), including new `rewrite_cache_roundtrip_and_single_flight_lock` and extended PostgreSQL persistence test covering query embeddings and retrieval results.
 - **Live verified:** standalone repeat `cached=false -> cached=true`; follow-up with different `top_k` returned `cached=false` with a `rewrite cached=true` usage event and identical rewritten query; budget-only settings PATCH left `corpus_version` unchanged; concurrent identical `/api/chat` requests produced one non-cached `rag` event + one cached `rag` event with identical answer/tokens and log lines `Response cache miss` then `Response cache hit`.
 
+## Cache Verification Pass + Settings Invalidation Fix
+
+- Independently verified all cache items with live `/api/chat`, `/api/chat/jobs`, settings, usage, and PostgreSQL checks (using `gemini-3.1-flash-lite-preview` after the `gemini-3-flash-preview` free-tier quota was exhausted):
+  - **Rewrite tracking + cache:** follow-up `Explain that again` with same history and different `top_k` produced `rewrite cached=false (139/3 tokens, cost 0.000015)` then `rewrite cached=true (same tokens, cost 0)` with identical rewritten query; usage summary delta included rewrite tokens/cost (`today_total_tokens +2973 = 142 rewrite + 2831 answer`).
+  - **Settings cache preservation:** budget-only `PATCH /api/settings` left `corpus_version` unchanged and the next identical question was `cached=true`; tuning change (`max_chunks_per_doc 2 -> 3`) bumped `corpus_version` and the same question was `cached=false`, reverting bumped again. Found/fixed a real bug where the prior tuning snapshot was captured after mutations (so tuning changes never invalidated); added `TuningFingerprint` captured before mutations plus `settings_cache_tests::tuning_fingerprint_detects_only_retrieval_tuning_changes`.
+  - **Single-flight:** two concurrent identical fresh requests produced one `cached=false` and one `cached=true` with identical answer/tokens, non-cached `today_requests +1`, cached `+1`, exactly two usage events, and logs `Response cache miss` then `Response cache hit`.
+  - **Persistent L2 caches:** after a full backend restart (L1 empty), the same question returned `cached=true` from Postgres `response_cache`; a retrieval L2 probe logged `Retrieval cache hit (Postgres L2)`; a different `top_k` probe bypassed the response+retrieval caches and logged `Query embedding cache hit (Postgres L2)` then `Hybrid retrieval completed retrieved=7`.
+  - **Clear behavior:** `POST /api/cache/clear` zeroed `response_cache`, `query_embedding_cache`, and `retrieval_cache` row counts while `usage_events` stayed at 38; `corpus_version` bumped `16 -> 17`.
+  - Added `info` logs for Postgres L2 query-embedding/retrieval hits.
+- Tests: full `cargo test` with `FOLIO_TEST_DATABASE_URL` -> **35 passed, 0 failed**.
+
 ## Deferred
 
 All medium-term #1 cache items (including the optional persistence, single-flight, and logging follow-ups) are now implemented. Remaining medium-term roadmap items (#2-#10) are left for a future planning/discussion cycle.
