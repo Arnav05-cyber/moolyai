@@ -24,6 +24,8 @@ export interface SourceItem {
   similarity: number | null;
   rrf_score: number;
   page_number: number | null;
+  /** Original 1-based `[Source N]` number; sources may be filtered. */
+  source_number: number;
 }
 
 export interface ChatRequest {

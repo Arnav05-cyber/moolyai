@@ -263,6 +263,14 @@ Committed and pushed to `main`:
 - **Frontend**: Settings shows cache backend/persisted entries, usage summary, budget progress bars, editable budget controls + enforcement mode, recent usage events, separate clear-cache and reset-usage actions; Chat shows budget warnings inline with assistant messages.
 - **Tests**: 33 unit/integration tests (including an env-gated PostgreSQL persistence/restart/clear-preserves-usage test run with `FOLIO_TEST_DATABASE_URL`).
 
+## Citation Mapping + Math Rendering Fix
+
+- Backend `filter_cited_sources` now parses multi-citations (`[Source 1, 2]`, `[Source 1 and 2]`, ranges `[Source 1-3]`) while still rejecting non-source labels like `[Source 1, Page 6]`.
+- Response/DTO/cache now carry parallel `source_numbers` (and `SourceDto.source_number`) so filtering uncited excerpts no longer shifts `[Source N]` to the wrong source; legacy cached rows fall back to sequential numbering.
+- Frontend citation renderer maps each number via `source_number`, renders each number in `[Source 1, 2]` clickable, and overrides ReactMarkdown `urlTransform` so custom `folio-cite:` links are no longer stripped.
+- Math: both system prompts request `$...$` / `$$...$$`; frontend normalizes `\(...\)` / `\[...\]` delimiters before remark-math/KaTeX in chat answers and document preview.
+- Verified: `cargo check --all-targets` clean; `cargo test` **33 passed**; `npm run build` succeeded.
+
 ## Deferred
 
 Medium-term roadmap items were intentionally not implemented in this pass; they are left for a future planning/discussion cycle.

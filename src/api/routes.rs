@@ -68,11 +68,22 @@ fn parse_page_number(section_label: Option<&str>) -> Option<i32> {
     digits.parse::<i32>().ok()
 }
 
-fn map_sources(watched_folder: &Path, sources: Vec<RetrievedChunk>) -> Vec<SourceDto> {
+fn map_sources(
+    watched_folder: &Path,
+    sources: Vec<RetrievedChunk>,
+    source_numbers: Vec<usize>,
+) -> Vec<SourceDto> {
+    let numbers_valid = source_numbers.len() == sources.len();
     sources
         .into_iter()
-        .map(|s| {
+        .enumerate()
+        .map(|(idx, s)| {
             let page_number = parse_page_number(s.section_label.as_deref());
+            let source_number = if numbers_valid {
+                source_numbers[idx]
+            } else {
+                idx + 1
+            };
             SourceDto {
                 document_id: s.document_id,
                 chunk_id: s.chunk_id,
@@ -86,6 +97,7 @@ fn map_sources(watched_folder: &Path, sources: Vec<RetrievedChunk>) -> Vec<Sourc
                 similarity: s.vector_distance.map(|d| (1.0 - d).clamp(0.0, 1.0)),
                 rrf_score: s.rrf_score,
                 page_number,
+                source_number,
             }
         })
         .collect()
@@ -186,7 +198,7 @@ pub async fn chat(
         used_rag: resp.used_rag,
         effective_query: resp.effective_query,
         model: model_id,
-        sources: map_sources(&settings.watched_folder, resp.sources),
+        sources: map_sources(&settings.watched_folder, resp.sources, resp.source_numbers),
         touched_paths: Vec::new(),
         input_tokens: resp.input_tokens,
         output_tokens: resp.output_tokens,
@@ -253,7 +265,11 @@ pub async fn start_chat_job(
                             used_rag: resp.used_rag,
                             effective_query: resp.effective_query,
                             model: model_id.clone(),
-                            sources: map_sources(&watched_folder, resp.sources),
+                            sources: map_sources(
+                                &watched_folder,
+                                resp.sources,
+                                resp.source_numbers,
+                            ),
                             touched_paths: resp.touched_paths,
                             input_tokens: resp.input_tokens,
                             output_tokens: resp.output_tokens,

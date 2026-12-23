@@ -88,6 +88,9 @@ pub struct ChatResponse {
     pub used_rag: bool,
     pub effective_query: Option<String>,
     pub sources: Vec<RetrievedChunk>,
+    /// Original 1-based source numbers matching `sources` (kept after filtering
+    /// so `[Source N]` citations still point at the right excerpt).
+    pub source_numbers: Vec<usize>,
     pub touched_paths: Vec<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -114,8 +117,9 @@ Tool & Citation Rules:
 5. Never invent facts, quotes, page numbers, or filenames supposedly from the user's documents.
 6. If the user asks about a specific file that is not in `<retrieved_context>`, call `list_workspace_files` and `read_document` directly.
 7. Clearly distinguish between information grounded in the user's documents and general background knowledge.
-8. For arbitrary visual text reflow inside an existing PDF, explain clearly that PDFs store positioned glyphs rather than editable paragraphs, and offer alternatives: add a sticky-note annotation, extract content -> edit Markdown/DOCX -> regenerate a clean PDF, or perform page-level operations.
-9. All mutating tools automatically preview diffs/plans, ask the user for explicit approval, and create backups recoverable via Undo. If a user rejects an action, accept it gracefully and do not retry without being asked.
+8. Format mathematical expressions with Markdown LaTeX: inline math as `$...$` and display math as `$$...$$` (never use `\\(...\\)` or `\\[...\\]` delimiters).
+9. For arbitrary visual text reflow inside an existing PDF, explain clearly that PDFs store positioned glyphs rather than editable paragraphs, and offer alternatives: add a sticky-note annotation, extract content -> edit Markdown/DOCX -> regenerate a clean PDF, or perform page-level operations.
+10. All mutating tools automatically preview diffs/plans, ask the user for explicit approval, and create backups recoverable via Undo. If a user rejects an action, accept it gracefully and do not retry without being asked.
 "#;
 
 const REWRITE_PREAMBLE: &str = r#"
@@ -295,6 +299,7 @@ impl ChatService {
                     used_rag: cached.used_rag,
                     effective_query: cached.effective_query,
                     sources: cached.sources,
+                    source_numbers: cached.source_numbers,
                     touched_paths: Vec::new(),
                     input_tokens: cached.input_tokens,
                     output_tokens: cached.output_tokens,
@@ -427,7 +432,7 @@ impl ChatService {
         // Only surface sources that the answer actually cited with [Source N],
         // including excerpts discovered via tool-driven knowledge base searches.
         let all_sources = source_registry.snapshot().await;
-        let cited_sources = filter_cited_sources(&answer, &all_sources);
+        let (cited_sources, cited_numbers) = filter_cited_sources(&answer, &all_sources);
         let used_rag = !cited_sources.is_empty();
 
         if let Some(key) = response_key {
@@ -443,7 +448,7 @@ impl ChatService {
                             used_rag,
                             effective_query: effective_query.clone(),
                             sources: cited_sources.clone(),
-                            source_numbers: Vec::new(),
+                            source_numbers: cited_numbers.clone(),
                             input_tokens,
                             output_tokens,
                         },
@@ -457,6 +462,7 @@ impl ChatService {
             used_rag,
             effective_query,
             sources: cited_sources,
+            source_numbers: cited_numbers,
             touched_paths,
             input_tokens,
             output_tokens,
@@ -541,6 +547,7 @@ impl ChatService {
                     used_rag: cached.used_rag,
                     effective_query: cached.effective_query,
                     sources: cached.sources,
+                    source_numbers: cached.source_numbers,
                     touched_paths: Vec::new(),
                     input_tokens: cached.input_tokens,
                     output_tokens: cached.output_tokens,
@@ -600,6 +607,7 @@ Grounding & Security Rules:
 3. Never invent facts, quotes, page numbers, or filenames supposedly found in the user's documents.
 4. If the question asks about the user's documents and <retrieved_context> does not contain the answer, say so plainly.
 5. For general knowledge questions unrelated to the documents, answer helpfully using your general knowledge and do not pretend it came from the user's files.
+6. Format mathematical expressions with Markdown LaTeX: inline math as `$...$` and display math as `$$...$$` (never use `\\(...\\)` or `\\[...\\]` delimiters).
 "#;
 
         let agent = AgentBuilder::new(model)
@@ -621,7 +629,7 @@ Grounding & Security Rules:
             )
             .await;
         budget_warning = self.post_call_budget_warning().await.or(budget_warning);
-        let cited_sources = filter_cited_sources(&answer, &sources);
+        let (cited_sources, cited_numbers) = filter_cited_sources(&answer, &sources);
         let used_rag = !cited_sources.is_empty();
 
         if let Some(key) = response_key {
@@ -636,7 +644,7 @@ Grounding & Security Rules:
                         used_rag,
                         effective_query: effective_query.clone(),
                         sources: cited_sources.clone(),
-                        source_numbers: Vec::new(),
+                        source_numbers: cited_numbers.clone(),
                         input_tokens,
                         output_tokens,
                     },
@@ -649,6 +657,7 @@ Grounding & Security Rules:
             used_rag,
             effective_query,
             sources: cited_sources,
+            source_numbers: cited_numbers,
             touched_paths: Vec::new(),
             input_tokens,
             output_tokens,
@@ -804,57 +813,109 @@ fn is_meta_capability_question(lower_cleaned: &str) -> bool {
         .any(|marker| format!(" {} ", lower_cleaned).contains(marker))
 }
 
-/// Keep only the retrieved sources that the model actually cited with exact `[Source N]`
-/// AND verify against mismatched document citations (e.g., if the model read
-/// `DSP_Quiz2_Worked_Solutions.pdf` via tool and wrote `[Source 1, Page 6]`, do not
-/// falsely attach an unrelated pre-loaded `Weel 10_Lecture Notes.pdf`).
-pub fn filter_cited_sources(answer: &str, retrieved: &[RetrievedChunk]) -> Vec<RetrievedChunk> {
-    if retrieved.is_empty() {
-        return Vec::new();
+/// Parse the numeric list inside a `[Source ...]` citation such as `1`, `1, 2`,
+/// `1 and 2`, or `1-3`. Returns `None` for non-numeric labels like `1, Page 6`
+/// so tool-read citations can't masquerade as retrieved-source citations.
+fn parse_source_number_list(inner: &str) -> Option<Vec<usize>> {
+    let normalized = inner
+        .replace(" and ", ",")
+        .replace(" & ", ",")
+        .replace('–', "-")
+        .replace('—', "-");
+    let mut numbers = Vec::new();
+    for part in normalized.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            let start: usize = start.trim().parse().ok()?;
+            let end: usize = end.trim().parse().ok()?;
+            if start == 0 || end < start || end - start > 50 {
+                return None;
+            }
+            numbers.extend(start..=end);
+        } else {
+            let num: usize = part.parse().ok()?;
+            if num == 0 {
+                return None;
+            }
+            numbers.push(num);
+        }
     }
+    if numbers.is_empty() {
+        None
+    } else {
+        Some(numbers)
+    }
+}
 
-    let answer_lower = answer.to_lowercase();
-    let mut cited_indices = Vec::new();
+/// Extract all valid 1-based source numbers referenced by `[Source ...]`
+/// citations in an answer, in ascending order and deduplicated.
+pub fn extract_cited_source_numbers(answer: &str, source_count: usize) -> Vec<usize> {
+    let mut numbers = Vec::new();
     let mut rest = answer;
-
     while let Some(pos) = rest.find("[Source ") {
         let after = &rest[pos + 8..];
-        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let after_digits = &after[digits.len()..];
-
-        // Require closing `]` right after digits so `[Source 1, Page 6]` from a tool read doesn't misfire.
-        if after_digits.starts_with(']') {
-            if let Ok(num) = digits.parse::<usize>() {
-                if num >= 1 && num <= retrieved.len() && !cited_indices.contains(&(num - 1)) {
-                    let candidate = &retrieved[num - 1];
-                    let file_lower = candidate.file_name.to_lowercase();
-                    let stem_lower = file_lower
-                        .rsplit_once('.')
-                        .map(|(s, _)| s)
-                        .unwrap_or(&file_lower);
-
-                    // If the answer explicitly names another .pdf/.docx/.md file, only keep this
-                    // source if its own filename or stem is actually mentioned in the answer.
-                    let mentions_other_file = [".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".md", ".txt"]
-                        .iter()
-                        .any(|ext| answer_lower.contains(ext));
-
-                    if !mentions_other_file
-                        || answer_lower.contains(&file_lower)
-                        || answer_lower.contains(stem_lower)
-                    {
-                        cited_indices.push(num - 1);
-                    }
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        if let Some(parsed) = parse_source_number_list(&after[..end]) {
+            for num in parsed {
+                if num >= 1 && num <= source_count && !numbers.contains(&num) {
+                    numbers.push(num);
                 }
             }
         }
-        rest = after;
+        rest = &after[end + 1..];
+    }
+    numbers.sort_unstable();
+    numbers
+}
+
+/// Keep only the retrieved sources that the model actually cited with `[Source N]`
+/// (including multi-citations like `[Source 1, 2]` / `[Source 4-5]`) AND verify
+/// against mismatched document citations (e.g., if the model read
+/// `DSP_Quiz2_Worked_Solutions.pdf` via tool and wrote `[Source 1, Page 6]`, do not
+/// falsely attach an unrelated pre-loaded `Weel 10_Lecture Notes.pdf`).
+///
+/// Returns `(cited_sources, source_numbers)` where `source_numbers[i]` is the
+/// original 1-based `N` for `cited_sources[i]`, preserving citation mapping even
+/// when uncited sources are filtered out.
+pub fn filter_cited_sources(
+    answer: &str,
+    retrieved: &[RetrievedChunk],
+) -> (Vec<RetrievedChunk>, Vec<usize>) {
+    if retrieved.is_empty() {
+        return (Vec::new(), Vec::new());
     }
 
-    cited_indices
-        .into_iter()
-        .map(|i| retrieved[i].clone())
-        .collect()
+    let answer_lower = answer.to_lowercase();
+    let mentions_other_file = [".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".md", ".txt"]
+        .iter()
+        .any(|ext| answer_lower.contains(ext));
+
+    let mut kept_sources = Vec::new();
+    let mut kept_numbers = Vec::new();
+    for num in extract_cited_source_numbers(answer, retrieved.len()) {
+        let candidate = &retrieved[num - 1];
+        let file_lower = candidate.file_name.to_lowercase();
+        let stem_lower = file_lower
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(&file_lower);
+
+        // If the answer explicitly names another .pdf/.docx/.md file, only keep this
+        // source if its own filename or stem is actually mentioned in the answer.
+        if !mentions_other_file
+            || answer_lower.contains(&file_lower)
+            || answer_lower.contains(stem_lower)
+        {
+            kept_sources.push(candidate.clone());
+            kept_numbers.push(num);
+        }
+    }
+    (kept_sources, kept_numbers)
 }
 
 /// Detect whether a question likely references prior turns and benefits from query rewriting.
@@ -939,17 +1000,36 @@ mod tests {
             rrf_score: 0.01,
         };
 
-        let retrieved = vec![make("a.pdf"), make("b.pdf"), make("c.pdf")];
-        let kept = filter_cited_sources("See [Source 2] and also [Source 1].", &retrieved);
+        let retrieved = vec![make("a.pdf"), make("b.pdf"), make("c.pdf"), make("d.pdf"), make("e.pdf")];
+        let (kept, numbers) =
+            filter_cited_sources("See [Source 2] and also [Source 1].", &retrieved);
         assert_eq!(kept.len(), 2);
-        assert_eq!(kept[0].file_name, "b.pdf");
-        assert_eq!(kept[1].file_name, "a.pdf");
+        assert_eq!(kept[0].file_name, "a.pdf");
+        assert_eq!(kept[1].file_name, "b.pdf");
+        assert_eq!(numbers, vec![1, 2]);
 
-        let none = filter_cited_sources("I can edit PDFs for you!", &retrieved);
+        // Multi-citations and ranges keep every cited source with original numbers.
+        let (multi, multi_numbers) = filter_cited_sources(
+            "Mapping [Source 1, 2] and folding [Source 4, 5] plus [Source 1-3].",
+            &retrieved,
+        );
+        assert_eq!(
+            multi.iter().map(|s| s.file_name.as_str()).collect::<Vec<_>>(),
+            vec!["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf"]
+        );
+        assert_eq!(multi_numbers, vec![1, 2, 3, 4, 5]);
+
+        // Compacting uncited sources must preserve original numbering.
+        let (sparse, sparse_numbers) =
+            filter_cited_sources("Only [Source 2] and [Source 4].", &retrieved);
+        assert_eq!(sparse.len(), 2);
+        assert_eq!(sparse_numbers, vec![2, 4]);
+
+        let (none, _) = filter_cited_sources("I can edit PDFs for you!", &retrieved);
         assert!(none.is_empty());
 
         // Tool-read PDF wrongly labelled [Source 1, Page 6] must NOT attach unrelated a.pdf!
-        let mismatch = filter_cited_sources(
+        let (mismatch, _) = filter_cited_sources(
             "From DSP_Quiz2_Worked_Solutions.pdf [Source 1, Page 6]: answer is 2 kHz.",
             &[make("weel 10_lecture notes.pdf")],
         );

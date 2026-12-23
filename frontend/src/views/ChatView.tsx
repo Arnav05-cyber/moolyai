@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
@@ -8,6 +8,7 @@ import type { PendingApproval, SourceItem } from "../api/types";
 import type { ChatThread, Message } from "../store/chats";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { SourceRow } from "../components/SourceChip";
+import { normalizeMathDelimiters } from "../lib/markdown";
 
 interface ChatViewProps {
   thread: ChatThread | null;
@@ -20,11 +21,50 @@ interface ChatViewProps {
   onOpenSource: (source: SourceItem) => void;
 }
 
+/** Expand a citation list like `1, 2-4 and 5` into unique 1-based numbers. */
+function expandCitationList(list: string): number[] {
+  const normalized = list
+    .replace(/\s+and\s+/gi, ",")
+    .replace(/\s*&\s*/g, ",")
+    .replace(/[–—]/g, "-");
+  const numbers: number[] = [];
+  for (const raw of normalized.split(",")) {
+    const part = raw.trim();
+    if (!part) continue;
+    const range = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (range) {
+      const start = Number(range[1]);
+      const end = Number(range[2]);
+      if (start >= 1 && end >= start && end - start <= 50) {
+        for (let n = start; n <= end; n += 1) {
+          if (!numbers.includes(n)) numbers.push(n);
+        }
+      }
+    } else if (/^\d+$/.test(part)) {
+      const num = Number(part);
+      if (num >= 1 && !numbers.includes(num)) numbers.push(num);
+    }
+  }
+  return numbers;
+}
+
 function linkCitationsInMarkdown(content: string): string {
   return content.replace(
-    /\[Source\s+(\d+)([^\]]*)\]/gi,
-    (match, num: string) => `[${match}](folio-cite:${num})`,
+    /\[Source\s+(\d+(?:\s*(?:,|and|&|[-–—])\s*\d+)*)\]/gi,
+    (match, list: string) => {
+      const numbers = expandCitationList(list);
+      if (numbers.length === 0) return match;
+      return `[Source ${numbers.join(", ")}](folio-cite:${numbers.join(",")})`;
+    },
   );
+}
+
+function findSourceByNumber(
+  sources: SourceItem[] | undefined,
+  number: number,
+): SourceItem | undefined {
+  if (!sources) return undefined;
+  return sources.find((source, index) => (source.source_number ?? index + 1) === number);
 }
 
 const SUGGESTIONS = [
@@ -109,30 +149,48 @@ export function ChatView({
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm, remarkMath]}
                         rehypePlugins={[rehypeKatex]}
+                        urlTransform={(url) =>
+                          url.startsWith("folio-cite:") ? url : defaultUrlTransform(url)
+                        }
                         components={{
                           a: ({ href, children }) => {
                             if (href?.startsWith("folio-cite:")) {
-                              const num = Number(href.slice("folio-cite:".length));
-                              const source = msg.sources?.[num - 1];
+                              const numbers = expandCitationList(
+                                href.slice("folio-cite:".length),
+                              );
                               return (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (source) {
-                                      onOpenSource(source);
-                                    } else if (msg.sources && msg.sources.length > 0) {
-                                      onOpenSource(msg.sources[0]);
+                                <span className="mx-0.5 inline-flex items-baseline gap-0.5 rounded border border-[var(--color-primary)]/30 bg-[var(--color-secondary-container)] px-1.5 py-0.5 align-baseline font-mono text-[11.5px] font-medium text-[var(--color-primary)]">
+                                  [Source{" "}
+                                  {numbers.map((num, index) => {
+                                    const source = findSourceByNumber(msg.sources, num);
+                                    if (!source) {
+                                      return (
+                                        <span key={num}>
+                                          {index > 0 ? ", " : ""}
+                                          {num}
+                                        </span>
+                                      );
                                     }
-                                  }}
-                                  className="mx-0.5 inline-flex items-center rounded border border-[var(--color-primary)]/30 bg-[var(--color-secondary-container)] px-1.5 py-0.5 align-baseline font-mono text-[11.5px] font-medium text-[var(--color-primary)] transition-colors hover:bg-[var(--color-secondary-container)]/70"
-                                  title={
-                                    source
-                                      ? `Open ${source.file_name}${source.section_label ? ` ? ${source.section_label}` : ""}`
-                                      : "Open cited source"
-                                  }
-                                >
-                                  {children}
-                                </button>
+                                    return (
+                                      <span key={num}>
+                                        {index > 0 ? ", " : ""}
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenSource(source)}
+                                          className="hover:underline"
+                                          title={
+                                            source.section_label
+                                              ? `Open ${source.file_name} - ${source.section_label}`
+                                              : `Open ${source.file_name}`
+                                          }
+                                        >
+                                          {num}
+                                        </button>
+                                      </span>
+                                    );
+                                  })}
+                                  ]
+                                </span>
                               );
                             }
                             return (
@@ -143,7 +201,7 @@ export function ChatView({
                           },
                         }}
                       >
-                        {linkCitationsInMarkdown(msg.content)}
+                        {linkCitationsInMarkdown(normalizeMathDelimiters(msg.content))}
                       </ReactMarkdown>
                     </div>
                     {msg.touchedPaths && msg.touchedPaths.length > 0 && (

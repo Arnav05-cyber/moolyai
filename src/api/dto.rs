@@ -42,6 +42,8 @@ pub struct SourceDto {
     pub similarity: Option<f64>,
     pub rrf_score: f64,
     pub page_number: Option<i32>,
+    /// Original 1-based citation number (`[Source N]`) for this excerpt.
+    pub source_number: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

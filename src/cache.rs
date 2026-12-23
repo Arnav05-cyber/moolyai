@@ -423,7 +423,13 @@ impl RagCache {
                 Vec::new()
             }
         };
-        let source_numbers: Vec<usize> = serde_json::from_value(row.source_numbers).unwrap_or_default();
+        let mut source_numbers: Vec<usize> =
+            serde_json::from_value(row.source_numbers).unwrap_or_default();
+        // Entries cached before source_numbers existed stored compacted sources;
+        // fall back to sequential numbering for those legacy rows.
+        if source_numbers.len() != sources.len() {
+            source_numbers = (1..=sources.len()).collect();
+        }
         let cached = CachedChatResponse {
             answer: row.answer,
             used_rag: row.used_rag,

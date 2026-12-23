@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
+import { normalizeMathDelimiters } from "../lib/markdown";
 import {
   Check,
   Code2,
@@ -483,7 +484,7 @@ export function DocumentPanel({
               remarkPlugins={[remarkGfm, remarkMath]}
               rehypePlugins={[rehypeKatex]}
             >
-              {content.extracted_markdown || content.raw_text || ""}
+              {normalizeMathDelimiters(content.extracted_markdown || content.raw_text || "")}
             </ReactMarkdown>
           </div>
         ) : (
