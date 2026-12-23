@@ -278,6 +278,16 @@ Committed and pushed to `main`:
 - Both `answer_with_actions` and `answer_rag_only` now use `is_context_dependent(question, history)`: only context-dependent turns include conversation history in the cache key, prompt, and query rewrite. Standalone questions use `no-history` in the cache key and omit history from the prompt.
 - Live verified: same question with two different histories returned first `cached=false`, second `cached=true` with identical tokens/answer; cache stats went `response_misses=1, response_hits=1, response_hit_rate=0.5`. All 33 tests pass.
 
+## Cache Completion Pass (All #1 Follow-ups)
+
+- **Query-rewrite tracking + caching:** `rewrite_query_with` now records its Gemini call in the usage ledger as `mode="rewrite"` (input/output tokens + estimated cost), caches the rewritten query in Moka keyed by `(model, normalized question, history digest)` via `rewrite_key`/`get_rewrite`/`insert_rewrite`, and records a free cached usage event on rewrite hits. Rewrite spend is included in budget preflight (preflight re-checked after a rewrite call) and budget warnings.
+- **Settings saves stop wiping caches unnecessarily:** `PATCH /api/settings` snapshots retrieval tuning and calls `invalidate_retrieval()` only when `query_expansion_enabled`, `rerank_enabled`, `rrf_k`, or `max_chunks_per_doc` actually changed. Budget/cache-toggle/model/top_k/auto-index edits leave `corpus_version` and cached responses intact.
+- **Single-flight dedupe:** `RagCache::response_lock` uses a per-response-key `tokio::sync::Mutex` (`in_flight` Moka cache) so concurrent identical cacheable requests coalesce; the first runs and inserts, waiters re-check the cache and return the cached answer. Both agent and RAG-only paths use the same helper (`cached_response`).
+- **Persistent query-embedding + retrieval caches:** migration `20261223010000_persistent_query_retrieval_cache.sql` adds `query_embedding_cache` and `retrieval_cache` (JSONB payloads, TTL `expires_at`); `get_query_embedding`/`insert_query_embedding` and `get_retrieval`/`insert_retrieval` now read/write through Moka L1 -> Postgres L2. Expired rows are pruned by `cleanup_expired`, and `clear_all` clears all three persistent cache tables while still preserving `usage_events`.
+- **Cache logs at info:** response cache hit/miss, query-rewrite cache hit, rewrite completion, and retrieval cache hit are logged at `INFO` (visible with default `RUST_LOG`).
+- **Tests:** 34 passed (`cargo test`), including new `rewrite_cache_roundtrip_and_single_flight_lock` and extended PostgreSQL persistence test covering query embeddings and retrieval results.
+- **Live verified:** standalone repeat `cached=false -> cached=true`; follow-up with different `top_k` returned `cached=false` with a `rewrite cached=true` usage event and identical rewritten query; budget-only settings PATCH left `corpus_version` unchanged; concurrent identical `/api/chat` requests produced one non-cached `rag` event + one cached `rag` event with identical answer/tokens and log lines `Response cache miss` then `Response cache hit`.
+
 ## Deferred
 
-Medium-term roadmap items were intentionally not implemented in this pass; they are left for a future planning/discussion cycle.
+All medium-term #1 cache items (including the optional persistence, single-flight, and logging follow-ups) are now implemented. Remaining medium-term roadmap items (#2-#10) are left for a future planning/discussion cycle.

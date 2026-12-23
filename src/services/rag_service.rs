@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use sqlx::PgPool;
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::cache::RagCache;
 use crate::config::AppConfig;
@@ -126,7 +126,7 @@ impl RagService {
             &tuning_sig,
         );
         if let Some(hit) = self.cache.get_retrieval(&retrieval_key).await {
-            debug!(query = %trimmed, hits = hit.len(), "Retrieval cache hit");
+            info!(query = %trimmed, hits = hit.len(), "Retrieval cache hit");
             return Ok(hit);
         }
 

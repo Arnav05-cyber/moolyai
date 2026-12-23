@@ -27,6 +27,13 @@ pub struct CachedChatResponse {
     pub output_tokens: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedRewrite {
+    pub rewritten: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct CacheStatsSnapshot {
     pub cache_backend: &'static str,
@@ -104,6 +111,16 @@ struct ResponseCacheRow {
 }
 
 #[derive(Debug, sqlx::FromRow)]
+struct QueryEmbeddingRow {
+    vector: serde_json::Value,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct RetrievalCacheRow {
+    chunks: serde_json::Value,
+}
+
+#[derive(Debug, sqlx::FromRow)]
 struct UsageSummaryRow {
     today_input_tokens: i64,
     today_output_tokens: i64,
@@ -127,6 +144,12 @@ pub struct RagCache {
     query_embeddings: Cache<(String, String), Vec<f32>>,
     retrievals: Cache<String, Vec<RetrievedChunk>>,
     responses: Cache<String, CachedChatResponse>,
+    rewrites: Cache<String, CachedRewrite>,
+    /// Per-response-key locks used to coalesce concurrent identical requests
+    /// (single-flight) so only one model call is made for the same cache key.
+    in_flight: Cache<String, Arc<tokio::sync::Mutex<()>>>,
+    query_ttl: Duration,
+    retrieval_ttl: Duration,
     response_ttl: Duration,
     pool: OnceLock<PgPool>,
     corpus_version: AtomicU64,
@@ -160,6 +183,16 @@ impl RagCache {
                 .max_capacity(response_capacity.max(1))
                 .time_to_live(response_ttl)
                 .build(),
+            rewrites: Cache::builder()
+                .max_capacity(response_capacity.max(16))
+                .time_to_live(response_ttl)
+                .build(),
+            in_flight: Cache::builder()
+                .max_capacity(2048)
+                .time_to_idle(Duration::from_secs(300))
+                .build(),
+            query_ttl,
+            retrieval_ttl,
             response_ttl,
             pool: OnceLock::new(),
             corpus_version: AtomicU64::new(0),
@@ -293,6 +326,14 @@ impl RagCache {
         (format!("{}#{}", model, dim), normalize_cache_key(query))
     }
 
+    fn query_db_key(model: &str, dim: usize, query: &str) -> String {
+        sha256_hex(&format!("q|{}|{}|{}", model, dim, normalize_cache_key(query)))
+    }
+
+    fn ttl_expiry(ttl: Duration) -> chrono::DateTime<Utc> {
+        Utc::now() + chrono::Duration::seconds(ttl.as_secs().clamp(1, i64::MAX as u64) as i64)
+    }
+
     pub async fn get_query_embedding(
         &self,
         model: &str,
@@ -300,7 +341,39 @@ impl RagCache {
         query: &str,
     ) -> Option<Vec<f32>> {
         let key = Self::query_cache_key(model, dim, query);
-        self.query_embeddings.get(&key).await
+        if let Some(vec) = self.query_embeddings.get(&key).await {
+            return Some(vec);
+        }
+        // L2: persistent PostgreSQL mirror of query embeddings.
+        let pool = self.pool.get()?;
+        let db_key = Self::query_db_key(model, dim, query);
+        let row = match sqlx::query_as::<_, QueryEmbeddingRow>(
+            "SELECT vector FROM query_embedding_cache
+             WHERE cache_key = $1 AND expires_at > NOW()",
+        )
+        .bind(&db_key)
+        .fetch_optional(pool)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(e) => {
+                warn!(error = %e, "Persistent query embedding cache lookup failed; treating as miss");
+                return None;
+            }
+        };
+        let vec: Vec<f32> = match serde_json::from_value(row.vector) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "Failed to deserialize cached query embedding; discarding entry");
+                return None;
+            }
+        };
+        if vec.len() != dim {
+            return None;
+        }
+        self.query_embeddings.insert(key, vec.clone()).await;
+        Some(vec)
     }
 
     pub async fn insert_query_embedding(
@@ -311,7 +384,44 @@ impl RagCache {
         vector: Vec<f32>,
     ) {
         let key = Self::query_cache_key(model, dim, query);
-        self.query_embeddings.insert(key, vector).await;
+        self.query_embeddings.insert(key, vector.clone()).await;
+
+        let Some(pool) = self.pool.get() else {
+            return;
+        };
+        let db_key = Self::query_db_key(model, dim, query);
+        let vector_json = match serde_json::to_value(&vector) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "Failed to serialize query embedding; skipping persistent insert");
+                return;
+            }
+        };
+        let normalized_query = normalize_cache_key(query);
+        let expires_at = Self::ttl_expiry(self.query_ttl);
+        let result = sqlx::query(
+            "INSERT INTO query_embedding_cache
+                (cache_key, model, dimension, query, vector, created_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5, NOW(), $6)
+             ON CONFLICT (cache_key) DO UPDATE SET
+                model = EXCLUDED.model,
+                dimension = EXCLUDED.dimension,
+                query = EXCLUDED.query,
+                vector = EXCLUDED.vector,
+                created_at = NOW(),
+                expires_at = EXCLUDED.expires_at",
+        )
+        .bind(&db_key)
+        .bind(model)
+        .bind(dim.min(i32::MAX as usize) as i32)
+        .bind(&normalized_query)
+        .bind(vector_json)
+        .bind(expires_at)
+        .execute(pool)
+        .await;
+        if let Err(e) = result {
+            warn!(error = %e, "Failed to persist query embedding to PostgreSQL cache");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -341,11 +451,97 @@ impl RagCache {
     }
 
     pub async fn get_retrieval(&self, key: &str) -> Option<Vec<RetrievedChunk>> {
-        self.retrievals.get(key).await
+        if let Some(chunks) = self.retrievals.get(key).await {
+            return Some(chunks);
+        }
+        // L2: persistent PostgreSQL mirror of retrieval results.
+        let pool = self.pool.get()?;
+        let row = match sqlx::query_as::<_, RetrievalCacheRow>(
+            "SELECT chunks FROM retrieval_cache
+             WHERE cache_key = $1 AND expires_at > NOW()",
+        )
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(e) => {
+                warn!(error = %e, "Persistent retrieval cache lookup failed; treating as miss");
+                return None;
+            }
+        };
+        let chunks: Vec<RetrievedChunk> = match serde_json::from_value(row.chunks) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "Failed to deserialize cached retrieval; discarding entry");
+                return None;
+            }
+        };
+        self.retrievals.insert(key.to_string(), chunks.clone()).await;
+        Some(chunks)
     }
 
     pub async fn insert_retrieval(&self, key: String, chunks: Vec<RetrievedChunk>) {
-        self.retrievals.insert(key, chunks).await;
+        self.retrievals.insert(key.clone(), chunks.clone()).await;
+
+        let Some(pool) = self.pool.get() else {
+            return;
+        };
+        let chunks_json = match serde_json::to_value(&chunks) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "Failed to serialize retrieval chunks; skipping persistent insert");
+                return;
+            }
+        };
+        let expires_at = Self::ttl_expiry(self.retrieval_ttl);
+        let result = sqlx::query(
+            "INSERT INTO retrieval_cache (cache_key, chunks, created_at, expires_at)
+             VALUES ($1, $2, NOW(), $3)
+             ON CONFLICT (cache_key) DO UPDATE SET
+                chunks = EXCLUDED.chunks,
+                created_at = NOW(),
+                expires_at = EXCLUDED.expires_at",
+        )
+        .bind(&key)
+        .bind(chunks_json)
+        .bind(expires_at)
+        .execute(pool)
+        .await;
+        if let Err(e) = result {
+            warn!(error = %e, "Failed to persist retrieval result to PostgreSQL cache");
+        }
+    }
+
+    pub fn rewrite_key(&self, model: &str, question: &str, history_digest: &str) -> String {
+        sha256_hex(&format!(
+            "rw|model={}|h={}|q={}",
+            model,
+            history_digest,
+            normalize_cache_key(question)
+        ))
+    }
+
+    pub async fn get_rewrite(&self, key: &str) -> Option<CachedRewrite> {
+        self.rewrites.get(key).await
+    }
+
+    pub async fn insert_rewrite(&self, key: String, rewrite: CachedRewrite) {
+        self.rewrites.insert(key, rewrite).await;
+    }
+
+    /// Acquire the per-response-key single-flight lock. Concurrent identical
+    /// requests wait for the first one to finish and then read its cached result
+    /// instead of issuing duplicate model calls.
+    pub async fn response_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = self
+            .in_flight
+            .get_with(key.to_string(), async {
+                Arc::new(tokio::sync::Mutex::new(()))
+            })
+            .await;
+        mutex.lock_owned().await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -693,6 +889,18 @@ impl RagCache {
             .execute(pool)
             .await?
             .rows_affected();
+        let expired_queries = sqlx::query(
+            "DELETE FROM query_embedding_cache WHERE expires_at <= NOW()",
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        let expired_retrievals = sqlx::query(
+            "DELETE FROM retrieval_cache WHERE expires_at <= NOW()",
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
         let retained = max_rows.clamp(1, i64::MAX as u64) as i64;
         let trimmed = sqlx::query(
             "DELETE FROM response_cache
@@ -706,7 +914,7 @@ impl RagCache {
         .execute(pool)
         .await?
         .rows_affected();
-        Ok(expired + trimmed)
+        Ok(expired + expired_queries + expired_retrievals + trimmed)
     }
 
     pub async fn stats(&self) -> CacheStatsSnapshot {
@@ -747,7 +955,12 @@ impl RagCache {
     #[allow(dead_code)]
     pub async fn clear_response_cache(&self) {
         self.responses.invalidate_all();
-        self.clear_persistent_responses().await;
+        self.rewrites.invalidate_all();
+        if let Some(pool) = self.pool.get() {
+            if let Err(e) = sqlx::query("DELETE FROM response_cache").execute(pool).await {
+                warn!(error = %e, "Failed to clear persistent response_cache");
+            }
+        }
     }
 
     /// Clear all caches and reset in-memory cache counters. The persistent
@@ -756,7 +969,8 @@ impl RagCache {
         self.query_embeddings.invalidate_all();
         self.retrievals.invalidate_all();
         self.responses.invalidate_all();
-        self.clear_persistent_responses().await;
+        self.rewrites.invalidate_all();
+        self.clear_persistent_caches().await;
         let version = self.corpus_version.fetch_add(1, Ordering::Release) + 1;
         self.persist_corpus_version_now(version).await;
         self.response_hits.store(0, Ordering::Relaxed);
@@ -767,10 +981,17 @@ impl RagCache {
         self.saved_output_tokens.store(0, Ordering::Relaxed);
     }
 
-    async fn clear_persistent_responses(&self) {
-        if let Some(pool) = self.pool.get() {
-            if let Err(e) = sqlx::query("DELETE FROM response_cache").execute(pool).await {
-                warn!(error = %e, "Failed to clear persistent response_cache");
+    async fn clear_persistent_caches(&self) {
+        let Some(pool) = self.pool.get() else {
+            return;
+        };
+        for (label, sql) in [
+            ("response_cache", "DELETE FROM response_cache"),
+            ("query_embedding_cache", "DELETE FROM query_embedding_cache"),
+            ("retrieval_cache", "DELETE FROM retrieval_cache"),
+        ] {
+            if let Err(e) = sqlx::query(sql).execute(pool).await {
+                warn!(error = %e, table = label, "Failed to clear persistent cache table");
             }
         }
     }
@@ -1042,6 +1263,51 @@ mod tests {
         assert!(lite > 0.0);
         assert_eq!(estimate_cost_usd("gemini", 0, 0), 0.0);
     }
+    #[tokio::test]
+    async fn rewrite_cache_roundtrip_and_single_flight_lock() {
+        let cache = std::sync::Arc::new(new_cache());
+        let key = cache.rewrite_key("gemini", "Explain that again", "hist-a");
+        assert!(cache.get_rewrite(&key).await.is_none());
+        cache
+            .insert_rewrite(
+                key.clone(),
+                CachedRewrite {
+                    rewritten: "explain sampling".to_string(),
+                    input_tokens: 40,
+                    output_tokens: 10,
+                },
+            )
+            .await;
+        let hit = cache.get_rewrite(&key).await.expect("rewrite cache hit");
+        assert_eq!(hit.rewritten, "explain sampling");
+        assert_eq!(hit.input_tokens, 40);
+        assert_ne!(
+            key,
+            cache.rewrite_key("gemini", "Explain that again", "hist-b")
+        );
+
+        // A second holder of the same response-key lock must wait until the
+        // first guard is dropped (single-flight coalescing).
+        let guard = cache.response_lock(&key).await;
+        let cache_clone = cache.clone();
+        let wait_key = key.clone();
+        let waiter = tokio::spawn(async move {
+            let _guard = cache_clone.response_lock(&wait_key).await;
+            true
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "second request should wait on lock");
+        drop(guard);
+        let done = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter released")
+            .expect("waiter join");
+        assert!(done);
+
+        cache.clear_all().await;
+        assert!(cache.get_rewrite(&key).await.is_none());
+    }
+
     /// PostgreSQL-backed integration test. Runs only when `FOLIO_TEST_DATABASE_URL`
     /// is set, so normal `cargo test` remains self-contained.
     #[tokio::test]
@@ -1107,6 +1373,50 @@ mod tests {
         let hit = cache_b.get_response(&key).await.expect("persisted hit");
         assert_eq!(hit.answer, format!("persisted answer {unique}"));
         assert_eq!(hit.input_tokens, 321);
+
+        // Query embeddings and retrieval results also read through from Postgres.
+        let persistent_query = format!("persistent query {unique}");
+        cache_a
+            .insert_query_embedding("test-embed", 2, &persistent_query, vec![0.25, 0.75])
+            .await;
+        let embedding = cache_b
+            .get_query_embedding("test-embed", 2, &persistent_query)
+            .await
+            .expect("persisted query embedding");
+        assert_eq!(embedding, vec![0.25, 0.75]);
+
+        let retrieval_key = cache_a.retrieval_key(
+            "test-embed",
+            2,
+            &persistent_query,
+            5,
+            None,
+            None,
+            "test-tuning",
+        );
+        let chunk = RetrievedChunk {
+            chunk_id: Uuid::new_v4(),
+            document_id: Uuid::new_v4(),
+            file_name: "persisted.pdf".to_string(),
+            file_path: "c:/assistant/persisted.pdf".to_string(),
+            file_type: Some("pdf".to_string()),
+            chunk_index: 0,
+            content: format!("persisted chunk {unique}"),
+            section_label: Some("Page 1".to_string()),
+            heading: None,
+            vector_distance: Some(0.2),
+            fts_rank: None,
+            rrf_score: 0.01,
+        };
+        cache_a
+            .insert_retrieval(retrieval_key.clone(), vec![chunk])
+            .await;
+        let chunks = cache_b
+            .get_retrieval(&retrieval_key)
+            .await
+            .expect("persisted retrieval");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].content, format!("persisted chunk {unique}"));
 
         // Usage ledger persists and cache clear must NOT erase spend history.
         let unique_model = format!("test-budget-{unique}");

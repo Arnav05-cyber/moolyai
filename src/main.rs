@@ -107,11 +107,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if config.cache_backend == "postgres" {
         cache.attach_pool(pool.clone());
         match cache.init_persistent_state().await {
-            Ok(version) => info!(corpus_version = version, "Persistent response cache + usage ledger enabled"),
+            Ok(version) => info!(
+                corpus_version = version,
+                "Persistent cache (responses, query embeddings, retrievals) + usage ledger enabled"
+            ),
             Err(e) => warn!(error = %e, "Failed to initialize persistent cache state; continuing with in-memory cache"),
         }
     } else {
-        info!("CACHE_BACKEND=memory; persistent response cache disabled");
+        info!("CACHE_BACKEND=memory; persistent caches disabled");
     }
     let path_locks = Arc::new(PathLocks::default());
 

@@ -4,11 +4,11 @@ use anyhow::Result;
 use rig_agent::prelude::*;
 use rig_core::operation;
 use rig_core::DynModel;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::actions::ActionService;
 use crate::cache::{
-    normalize_cache_key, sha256_hex, BudgetExceeded, CachedChatResponse, RagCache,
+    normalize_cache_key, sha256_hex, BudgetExceeded, CachedChatResponse, CachedRewrite, RagCache,
 };
 use crate::repository::chunk_repository::RetrievedChunk;
 use crate::runtime::RuntimeSettings;
@@ -167,6 +167,51 @@ impl ChatService {
             .response_cache_enabled
     }
 
+    /// Return a cached side-effect-free response for `key` (if present) and
+    /// record a free cached usage event. Logs at `info` so cache activity shows
+    /// up in default-level/Loki logs.
+    async fn cached_response(
+        &self,
+        key: &str,
+        mode: &str,
+        model_key: &str,
+        workspace_path: &str,
+    ) -> Option<ChatResponse> {
+        let Some(cached) = self.cache.get_response(key).await else {
+            info!(mode, "Response cache miss");
+            return None;
+        };
+        info!(
+            mode,
+            input_tokens = cached.input_tokens,
+            output_tokens = cached.output_tokens,
+            sources = cached.sources.len(),
+            "Response cache hit"
+        );
+        self.cache
+            .record_usage_event(
+                mode,
+                model_key,
+                Some(workspace_path),
+                cached.input_tokens,
+                cached.output_tokens,
+                true,
+            )
+            .await;
+        Some(ChatResponse {
+            answer: cached.answer,
+            used_rag: cached.used_rag,
+            effective_query: cached.effective_query,
+            sources: cached.sources,
+            source_numbers: cached.source_numbers,
+            touched_paths: Vec::new(),
+            input_tokens: cached.input_tokens,
+            output_tokens: cached.output_tokens,
+            cached: true,
+            budget_warning: None,
+        })
+    }
+
     /// Returns `(workspace_path, warning_message)` or a hard-budget error.
     async fn budget_preflight(&self) -> Result<(String, Option<String>), BudgetExceeded> {
         let settings = self.runtime_settings.read().await.clone();
@@ -261,7 +306,7 @@ impl ChatService {
             .watched_folder
             .to_string_lossy()
             .to_string();
-        let mut budget_warning: Option<String> = None;
+        let mut budget_warning: Option<String>;
         let cache_enabled = self.response_cache_enabled().await;
         let cacheable_turn = cache_enabled && !looks_like_mutating_request(question);
         let context_dependent = is_context_dependent(question, history);
@@ -286,40 +331,33 @@ impl ChatService {
         } else {
             None
         };
-        if let Some(key) = response_key.as_deref() {
-            if let Some(cached) = self.cache.get_response(key).await {
-                debug!(question = %question, "Agent response cache hit");
-                self.cache
-                    .record_usage_event(
-                        "agent",
-                        model_key,
-                        Some(&workspace_path),
-                        cached.input_tokens,
-                        cached.output_tokens,
-                        true,
-                    )
-                    .await;
-                return Ok(ChatResponse {
-                    answer: cached.answer,
-                    used_rag: cached.used_rag,
-                    effective_query: cached.effective_query,
-                    sources: cached.sources,
-                    source_numbers: cached.source_numbers,
-                    touched_paths: Vec::new(),
-                    input_tokens: cached.input_tokens,
-                    output_tokens: cached.output_tokens,
-                    cached: true,
-                    budget_warning,
-                });
+        // Cache lookup runs under a per-key single-flight lock so concurrent
+        // identical requests coalesce instead of duplicating the model call.
+        let _response_guard = match response_key.as_deref() {
+            Some(key) => {
+                let guard = self.cache.response_lock(key).await;
+                if let Some(cached) = self
+                    .cached_response(key, "agent", model_key, &workspace_path)
+                    .await
+                {
+                    return Ok(cached);
+                }
+                Some(guard)
             }
-        }
+            None => None,
+        };
 
         let (_, preflight_warning) = self.budget_preflight().await?;
         budget_warning = preflight_warning;
 
         let (effective_query, retrieved) = if used_rag {
             let search_query = if context_dependent {
-                self.rewrite_query_with(&model, question, history).await
+                let rewritten = self
+                    .rewrite_query_with(&model, model_key, question, history, &workspace_path)
+                    .await;
+                let (_, rewrite_warning) = self.budget_preflight().await?;
+                budget_warning = rewrite_warning.or(budget_warning);
+                rewritten.rewritten
             } else {
                 question.to_string()
             };
@@ -515,7 +553,7 @@ impl ChatService {
             .watched_folder
             .to_string_lossy()
             .to_string();
-        let mut budget_warning: Option<String> = None;
+        let mut budget_warning: Option<String>;
         let cache_enabled = self.response_cache_enabled().await;
         let context_dependent = is_context_dependent(question, history);
         let history_digest = if context_dependent {
@@ -539,40 +577,31 @@ impl ChatService {
         } else {
             None
         };
-        if let Some(key) = response_key.as_deref() {
-            if let Some(cached) = self.cache.get_response(key).await {
-                debug!(question = %question, "RAG response cache hit");
-                self.cache
-                    .record_usage_event(
-                        "rag",
-                        model_key,
-                        Some(&workspace_path),
-                        cached.input_tokens,
-                        cached.output_tokens,
-                        true,
-                    )
-                    .await;
-                return Ok(ChatResponse {
-                    answer: cached.answer,
-                    used_rag: cached.used_rag,
-                    effective_query: cached.effective_query,
-                    sources: cached.sources,
-                    source_numbers: cached.source_numbers,
-                    touched_paths: Vec::new(),
-                    input_tokens: cached.input_tokens,
-                    output_tokens: cached.output_tokens,
-                    cached: true,
-                    budget_warning,
-                });
+        let _response_guard = match response_key.as_deref() {
+            Some(key) => {
+                let guard = self.cache.response_lock(key).await;
+                if let Some(cached) = self
+                    .cached_response(key, "rag", model_key, &workspace_path)
+                    .await
+                {
+                    return Ok(cached);
+                }
+                Some(guard)
             }
-        }
+            None => None,
+        };
 
         let (_, preflight_warning) = self.budget_preflight().await?;
         budget_warning = preflight_warning;
 
         let (effective_query, sources) = if used_rag {
             let search_query = if context_dependent {
-                self.rewrite_query_with(&model, question, history).await
+                let rewritten = self
+                    .rewrite_query_with(&model, model_key, question, history, &workspace_path)
+                    .await;
+                let (_, rewrite_warning) = self.budget_preflight().await?;
+                budget_warning = rewrite_warning.or(budget_warning);
+                rewritten.rewritten
             } else {
                 question.to_string()
             };
@@ -678,15 +707,50 @@ Grounding & Security Rules:
 
     #[allow(dead_code)]
     async fn rewrite_query(&self, question: &str, history: &ConversationHistory) -> String {
-        self.rewrite_query_with(&self.model, question, history).await
+        let workspace_path = self
+            .runtime_settings
+            .read()
+            .await
+            .watched_folder
+            .to_string_lossy()
+            .to_string();
+        self.rewrite_query_with(&self.model, "cli-default", question, history, &workspace_path)
+            .await
+            .rewritten
     }
 
+    /// Rewrite a context-dependent follow-up into a standalone search query.
+    /// Results are cached by model + normalized question + history digest, and
+    /// rewrite tokens are recorded in the usage ledger like any other model call.
     async fn rewrite_query_with(
         &self,
         model: &CompletionModel,
+        model_key: &str,
         question: &str,
         history: &ConversationHistory,
-    ) -> String {
+        workspace_path: &str,
+    ) -> CachedRewrite {
+        let digest = history_digest(history);
+        let key = self.cache.rewrite_key(model_key, question, &digest);
+        if let Some(hit) = self.cache.get_rewrite(&key).await {
+            info!(
+                question = %question,
+                rewritten = %hit.rewritten,
+                "Query rewrite cache hit"
+            );
+            self.cache
+                .record_usage_event(
+                    "rewrite",
+                    model_key,
+                    Some(workspace_path),
+                    hit.input_tokens,
+                    hit.output_tokens,
+                    true,
+                )
+                .await;
+            return hit;
+        }
+
         let agent = AgentBuilder::new(model.clone())
             .preamble(REWRITE_PREAMBLE)
             .build();
@@ -699,17 +763,40 @@ Grounding & Security Rules:
 
         match agent.prompt(prompt).await {
             Ok(resp) => {
+                let input_tokens = resp.usage.input_tokens.unwrap_or(0);
+                let output_tokens = resp.usage.output_tokens.unwrap_or(0);
                 let rewritten = resp.output().trim().trim_matches('"').to_string();
-                if rewritten.is_empty() || rewritten.len() > 300 {
+                let rewritten = if rewritten.is_empty() || rewritten.len() > 300 {
                     question.to_string()
                 } else {
-                    debug!(original = %question, rewritten = %rewritten, "Rewrote follow-up query");
+                    info!(original = %question, rewritten = %rewritten, "Rewrote follow-up query");
                     rewritten
-                }
+                };
+                self.cache
+                    .record_usage_event(
+                        "rewrite",
+                        model_key,
+                        Some(workspace_path),
+                        input_tokens,
+                        output_tokens,
+                        false,
+                    )
+                    .await;
+                let outcome = CachedRewrite {
+                    rewritten,
+                    input_tokens,
+                    output_tokens,
+                };
+                self.cache.insert_rewrite(key, outcome.clone()).await;
+                outcome
             }
             Err(e) => {
                 warn!(error = %e, "Query rewriting failed; using original query");
-                question.to_string()
+                CachedRewrite {
+                    rewritten: question.to_string(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                }
             }
         }
     }

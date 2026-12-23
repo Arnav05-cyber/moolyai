@@ -657,13 +657,33 @@ pub async fn update_settings(
                 settings.budget_enforcement = normalized;
             }
         }
+        let (
+            prior_query_expansion,
+            prior_rerank,
+            prior_rrf_k,
+            prior_max_chunks_per_doc,
+        ) = (
+            settings.query_expansion_enabled,
+            settings.rerank_enabled,
+            settings.rrf_k,
+            settings.max_chunks_per_doc,
+        );
         state.rag_service.update_tuning(RetrievalTuning {
             query_expansion_enabled: settings.query_expansion_enabled,
             rerank_enabled: settings.rerank_enabled,
             rrf_k: settings.rrf_k,
             max_chunks_per_doc: settings.max_chunks_per_doc,
         });
-        state.rag_service.cache().invalidate_retrieval();
+        // Only invalidate retrieval/response caches when retrieval tuning actually
+        // changed. Budget, cache-toggle, model, top_k and auto-index edits are
+        // already part of cache keys (or don't affect cached content).
+        let tuning_changed = prior_query_expansion != settings.query_expansion_enabled
+            || prior_rerank != settings.rerank_enabled
+            || (prior_rrf_k - settings.rrf_k).abs() > f64::EPSILON
+            || prior_max_chunks_per_doc != settings.max_chunks_per_doc;
+        if tuning_changed {
+            state.rag_service.cache().invalidate_retrieval();
+        }
         if let Err(e) = settings.save() {
             warn!(error = %e, "Failed to persist folio_settings.json");
         }
