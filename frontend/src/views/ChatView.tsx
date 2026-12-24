@@ -3,7 +3,7 @@ import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
-import { ArrowUp, FileText, Loader2 } from "lucide-react";
+import { ArrowUp, FileText, Loader2, Square } from "lucide-react";
 import type { PendingApproval, SourceItem } from "../api/types";
 import type { ChatThread, Message } from "../store/chats";
 import { ApprovalCard } from "../components/ApprovalCard";
@@ -13,9 +13,11 @@ import { normalizeMathDelimiters } from "../lib/markdown";
 interface ChatViewProps {
   thread: ChatThread | null;
   sending: boolean;
+  cancelling: boolean;
   pendingApproval: PendingApproval | null;
   error: string | null;
   onSend: (message: string) => void;
+  onStop: () => void;
   onDecideApproval: (approvalId: string, approve: boolean) => Promise<void>;
   onOpenDocument: (path: string, documentId?: string | null) => void;
   onOpenSource: (source: SourceItem) => void;
@@ -76,9 +78,11 @@ const SUGGESTIONS = [
 export function ChatView({
   thread,
   sending,
+  cancelling,
   pendingApproval,
   error,
   onSend,
+  onStop,
   onDecideApproval,
   onOpenDocument,
   onOpenSource,
@@ -88,10 +92,14 @@ export function ChatView({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const messages: Message[] = thread?.messages ?? [];
+  const hasStreamingAssistant = messages.some(
+    (m) => m.role === "assistant" && m.streaming,
+  );
+  const lastMessageContent = messages[messages.length - 1]?.content ?? "";
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, sending, pendingApproval?.id]);
+    endRef.current?.scrollIntoView({ behavior: sending ? "auto" : "smooth" });
+  }, [messages.length, sending, pendingApproval?.id, lastMessageContent]);
 
   const submit = () => {
     const trimmed = draft.trim();
@@ -203,7 +211,18 @@ export function ChatView({
                       >
                         {linkCitationsInMarkdown(normalizeMathDelimiters(msg.content))}
                       </ReactMarkdown>
+                      {msg.streaming && (
+                        <span
+                          aria-label="Streaming response"
+                          className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-sm bg-[var(--color-primary)] align-text-bottom"
+                        />
+                      )}
                     </div>
+                    {msg.stopped && (
+                      <div className="mt-2 inline-flex items-center rounded-md border border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-ink-muted)]">
+                        Generation stopped
+                      </div>
+                    )}
                     {msg.touchedPaths && msg.touchedPaths.length > 0 && (
                       <div className="mt-3 flex flex-wrap items-center gap-2">
                         {msg.touchedPaths.map((p) => (
@@ -247,7 +266,7 @@ export function ChatView({
                 <ApprovalCard approval={pendingApproval} onDecide={onDecideApproval} />
               )}
 
-              {sending && !pendingApproval && (
+              {sending && !pendingApproval && !hasStreamingAssistant && (
                 <div className="flex items-center gap-2.5 px-1 text-[14px] text-[var(--color-ink-muted)]">
                   <Loader2 className="h-4 w-4 animate-spin text-[var(--color-primary)]" />
                   Working on your request…
@@ -287,15 +306,27 @@ export function ChatView({
             placeholder="Ask a question, or ask Folio to edit PDFs & documents…"
             className="max-h-40 flex-1 resize-none bg-transparent px-2.5 py-2 text-[14.5px] leading-relaxed text-[var(--color-ink)] placeholder:text-[#8b908c] focus:outline-none"
           />
-          <button
-            type="button"
-            disabled={!draft.trim() || sending}
-            onClick={submit}
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--color-primary-btn)] px-3.5 text-[13.5px] font-medium text-white transition-colors hover:bg-[var(--color-primary-btn-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <span>Send</span>
-            <ArrowUp className="h-3.5 w-3.5" />
-          </button>
+          {sending ? (
+            <button
+              type="button"
+              disabled={cancelling}
+              onClick={onStop}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--color-outline-variant)] bg-[var(--color-surface-container)] px-3.5 text-[13.5px] font-medium text-[var(--color-ink)] transition-colors hover:bg-[var(--color-surface-bright)] disabled:cursor-not-allowed disabled:opacity-55"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              <span>{cancelling ? "Stopping…" : "Stop"}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!draft.trim()}
+              onClick={submit}
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--color-primary-btn)] px-3.5 text-[13.5px] font-medium text-white transition-colors hover:bg-[var(--color-primary-btn-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <span>Send</span>
+              <ArrowUp className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </div>

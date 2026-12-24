@@ -63,7 +63,12 @@ export interface ChatJobStart {
   job_id: string;
 }
 
-export type ChatJobStatus = "running" | "awaiting_approval" | "done" | "error";
+export type ChatJobStatus =
+  | "running"
+  | "awaiting_approval"
+  | "done"
+  | "error"
+  | "cancelled";
 
 export interface ChatJobResponse {
   job_id: string;
@@ -71,7 +76,68 @@ export interface ChatJobResponse {
   pending_approval: PendingApproval | null;
   response: ChatResponse | null;
   error: string | null;
+  partial_answer?: string | null;
 }
+
+export interface ChatJobSnapshotEvent {
+  seq: number;
+  type: "snapshot";
+  status: ChatJobStatus;
+  pending_approval: PendingApproval | null;
+  partial_answer: string;
+  response: ChatResponse | null;
+  error: string | null;
+}
+
+export interface ChatJobDeltaEvent {
+  seq: number;
+  type: "delta";
+  text: string;
+}
+
+export interface ChatJobResetEvent {
+  seq: number;
+  type: "reset";
+}
+
+export interface ChatJobApprovalEvent {
+  seq: number;
+  type: "approval";
+  pending_approval: PendingApproval;
+}
+
+export interface ChatJobRunningEvent {
+  seq: number;
+  type: "running";
+}
+
+export interface ChatJobDoneEvent {
+  seq: number;
+  type: "done";
+  response: ChatResponse;
+}
+
+export interface ChatJobErrorEvent {
+  seq: number;
+  type: "error";
+  error: string;
+}
+
+export interface ChatJobCancelledEvent {
+  seq: number;
+  type: "cancelled";
+  partial_answer: string;
+}
+
+export type ChatJobEvent =
+  | ChatJobSnapshotEvent
+  | ChatJobDeltaEvent
+  | ChatJobResetEvent
+  | ChatJobApprovalEvent
+  | ChatJobRunningEvent
+  | ChatJobDoneEvent
+  | ChatJobErrorEvent
+  | ChatJobCancelledEvent;
 
 export interface BackupItem {
   operation_id: string;

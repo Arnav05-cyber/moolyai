@@ -13,6 +13,10 @@ export interface Message {
     cached: boolean;
   };
   budgetWarning?: string | null;
+  /** True while assistant tokens are still streaming into this message. */
+  streaming?: boolean;
+  /** True when the user stopped generation; `content` holds the partial answer. */
+  stopped?: boolean;
   createdAt: number;
 }
 
@@ -30,7 +34,15 @@ export function loadThreads(): ChatThread[] {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as ChatThread[];
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    // A reload can interrupt an in-flight stream; persisted messages are never
+    // still streaming after the page reloads.
+    return parsed.map((thread) => ({
+      ...thread,
+      messages: (thread.messages ?? []).map((m) =>
+        m.streaming ? { ...m, streaming: false } : m,
+      ),
+    }));
   } catch {
     return [];
   }

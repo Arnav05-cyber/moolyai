@@ -14,6 +14,7 @@ import type {
   UsageEvent,
   UsageSummary,
   WorkspaceStatus,
+  ChatJobEvent,
   ChatJobResponse,
   ChatJobStart,
   ChatRequest,
@@ -61,6 +62,86 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+async function* streamChatJobEvents(
+  jobId: string,
+  signal?: AbortSignal,
+): AsyncGenerator<ChatJobEvent> {
+  const res = await fetch(
+    `${API_BASE}/api/chat/jobs/${encodeURIComponent(jobId)}/events`,
+    {
+      method: "GET",
+      headers: { Accept: "text/event-stream" },
+      signal,
+    },
+  );
+
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) message = body.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(message);
+  }
+  if (!res.body) {
+    throw new Error("Chat job event stream is not readable");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let dataLines: string[] = [];
+
+  const consumeLine = (rawLine: string): ChatJobEvent | null => {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === "") {
+      if (dataLines.length === 0) return null;
+      const payload = dataLines.join("\n");
+      dataLines = [];
+      try {
+        return JSON.parse(payload) as ChatJobEvent;
+      } catch {
+        return null;
+      }
+    }
+    if (line.startsWith(":") || !line.startsWith("data:")) return null;
+    const data = line.slice(5);
+    dataLines.push(data.startsWith(" ") ? data.slice(1) : data);
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIndex: number;
+      while ((newlineIndex = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newlineIndex);
+        buffer = buffer.slice(newlineIndex + 1);
+        const event = consumeLine(line);
+        if (event) yield event;
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.length > 0) {
+      const event = consumeLine(buffer);
+      if (event) yield event;
+    }
+    const trailing = consumeLine("");
+    if (trailing) yield trailing;
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore stream cancellation errors
+    }
+    reader.releaseLock();
+  }
+}
+
 export const api = {
   baseUrl: API_BASE,
 
@@ -80,6 +161,14 @@ export const api = {
 
   getChatJob: (jobId: string) =>
     request<ChatJobResponse>(`/api/chat/jobs/${encodeURIComponent(jobId)}`),
+
+  streamChatJobEvents: (jobId: string, signal?: AbortSignal) =>
+    streamChatJobEvents(jobId, signal),
+
+  cancelChatJob: (jobId: string) =>
+    request<ActionAck>(`/api/chat/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: "POST",
+    }),
 
   decideApproval: (approvalId: string, approve: boolean) =>
     request<ActionAck>(`/api/approvals/${encodeURIComponent(approvalId)}`, {

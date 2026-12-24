@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api/client";
-import type { CitationFocus, PendingApproval, SettingsResponse, SourceItem } from "./api/types";
+import type {
+  ChatResponse,
+  CitationFocus,
+  PendingApproval,
+  SettingsResponse,
+  SourceItem,
+} from "./api/types";
 import { DocumentPanel } from "./components/DocumentPanel";
 import { Sidebar, type AppView } from "./components/Sidebar";
 import {
@@ -33,6 +39,8 @@ export function App() {
     () => loadThreads()[0]?.id ?? null,
   );
   const [sending, setSending] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const activeJobIdRef = useRef<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
@@ -141,6 +149,7 @@ export function App() {
 
   const handleSend = async (text: string) => {
     setChatError(null);
+    setCancelling(false);
     let targetThread = activeThread;
 
     if (!targetThread) {
@@ -184,72 +193,174 @@ export function App() {
     setSending(true);
     setPendingApproval(null);
 
+    let assistantId: string | null = null;
+
+    const updateAssistant = (patch: (message: Message) => Message) => {
+      if (!assistantId) return;
+      const id = assistantId;
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                messages: t.messages.map((m) => (m.id === id ? patch(m) : m)),
+                updatedAt: Date.now(),
+              }
+            : t,
+        ),
+      );
+    };
+
+    const showApproval = (approval: PendingApproval) => {
+      setPendingApproval(approval);
+      // Automatically pop open the target file in the side panel for Proposed Changes diff!
+      const firstTarget = approval.targets[0];
+      if (
+        firstTarget &&
+        !firstTarget.includes(":\\") &&
+        !firstTarget.includes(":/")
+      ) {
+        setPanelDoc({ path: firstTarget, documentId: null });
+      }
+    };
+
+    const finalizeDone = (resp: ChatResponse) => {
+      setPendingApproval(null);
+      updateAssistant((m) => ({
+        ...m,
+        content: resp.answer,
+        sources: resp.sources,
+        touchedPaths: resp.touched_paths,
+        effectiveQuery: resp.effective_query,
+        usage: {
+          inputTokens: resp.input_tokens,
+          outputTokens: resp.output_tokens,
+          cached: resp.cached,
+        },
+        budgetWarning: resp.budget_warning ?? null,
+        streaming: false,
+        stopped: false,
+      }));
+      // Automatically open the latest touched/opened/edited file side-by-side!
+      if (resp.touched_paths && resp.touched_paths.length > 0) {
+        const latest = resp.touched_paths[resp.touched_paths.length - 1];
+        openDocumentPanel(latest, null);
+      }
+      setBackendOnline(true);
+    };
+
+    const finalizeCancelled = (partialAnswer: string) => {
+      setPendingApproval(null);
+      updateAssistant((m) => ({
+        ...m,
+        content: partialAnswer || m.content,
+        streaming: false,
+        stopped: true,
+      }));
+    };
+
     try {
-      const { job_id } = await api.startChatJob({
+      const start = await api.startChatJob({
         message: text,
         history: priorHistory,
         top_k: topK,
         model,
       });
+      const jobId = start.job_id;
+      activeJobIdRef.current = jobId;
 
-      while (true) {
-        await new Promise((resolve) => setTimeout(resolve, 450));
-        const job = await api.getChatJob(job_id);
+      assistantId = crypto.randomUUID();
+      const assistantMsgId = assistantId;
+      const assistantMsg: Message = {
+        id: assistantMsgId,
+        role: "assistant",
+        content: "",
+        streaming: true,
+        createdAt: Date.now(),
+      };
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                messages: [...t.messages, assistantMsg],
+                updatedAt: Date.now(),
+              }
+            : t,
+        ),
+      );
 
-        if (job.status === "awaiting_approval" && job.pending_approval) {
-          setPendingApproval(job.pending_approval);
-          // Automatically pop open the target file in the side panel for Proposed Changes diff!
-          const firstTarget = job.pending_approval.targets[0];
-          if (firstTarget && !firstTarget.includes(":\\") && !firstTarget.includes(":/")) {
-            setPanelDoc({ path: firstTarget, documentId: null });
+      // Sequence 0 is the initial snapshot when no job event has been emitted yet.
+      let lastSeq = -1;
+      let terminal = false;
+
+      for await (const event of api.streamChatJobEvents(jobId)) {
+        // Snapshot replay / lag resync can overlap live events; sequence numbers
+        // let us drop anything already reflected in the UI.
+        if (event.seq <= lastSeq) continue;
+        lastSeq = event.seq;
+
+        switch (event.type) {
+          case "snapshot": {
+            if (event.status === "awaiting_approval" && event.pending_approval) {
+              showApproval(event.pending_approval);
+            } else {
+              setPendingApproval(null);
+            }
+            updateAssistant((m) => ({ ...m, content: event.partial_answer }));
+            if (event.status === "done" && event.response) {
+              finalizeDone(event.response);
+              terminal = true;
+            } else if (event.status === "error") {
+              throw new Error(event.error || "Assistant request failed");
+            } else if (event.status === "cancelled") {
+              finalizeCancelled(event.partial_answer);
+              terminal = true;
+            }
+            break;
           }
-          continue;
+          case "delta":
+            updateAssistant((m) => ({ ...m, content: m.content + event.text }));
+            break;
+          case "reset":
+            updateAssistant((m) => ({ ...m, content: "" }));
+            break;
+          case "approval":
+            showApproval(event.pending_approval);
+            break;
+          case "running":
+            setPendingApproval(null);
+            break;
+          case "done":
+            finalizeDone(event.response);
+            terminal = true;
+            break;
+          case "error":
+            throw new Error(event.error || "Assistant request failed");
+          case "cancelled":
+            finalizeCancelled(event.partial_answer);
+            terminal = true;
+            break;
         }
 
-        if (job.status === "running") {
-          setPendingApproval(null);
-          continue;
-        }
+        if (terminal) break;
+      }
 
-        setPendingApproval(null);
-
+      if (!terminal) {
+        // Defensive resync if the SSE connection closed without a terminal event.
+        const job = await api.getChatJob(jobId);
         if (job.status === "done" && job.response) {
-          const resp = job.response;
-          const assistantMsg: Message = {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content: resp.answer,
-            sources: resp.sources,
-            touchedPaths: resp.touched_paths,
-            effectiveQuery: resp.effective_query,
-            usage: {
-              inputTokens: resp.input_tokens,
-              outputTokens: resp.output_tokens,
-              cached: resp.cached,
-            },
-            budgetWarning: resp.budget_warning ?? null,
-            createdAt: Date.now(),
-          };
-
-          setThreads((prev) =>
-            prev.map((t) =>
-              t.id === threadId
-                ? { ...t, messages: [...t.messages, assistantMsg], updatedAt: Date.now() }
-                : t,
-            ),
-          );
-
-          // Automatically open the latest touched/opened/edited file side-by-side!
-          if (resp.touched_paths && resp.touched_paths.length > 0) {
-            const latest = resp.touched_paths[resp.touched_paths.length - 1];
-            openDocumentPanel(latest, null);
-          }
-
-          setBackendOnline(true);
-          break;
+          finalizeDone(job.response);
+          terminal = true;
+        } else if (job.status === "cancelled") {
+          finalizeCancelled(job.partial_answer ?? "");
+          terminal = true;
+        } else if (job.status === "error") {
+          throw new Error(job.error || "Assistant request failed");
         }
-
-        throw new Error(job.error || "Assistant request failed");
+      }
+      if (!terminal) {
+        throw new Error("Chat stream ended unexpectedly");
       }
     } catch (e) {
       setPendingApproval(null);
@@ -259,9 +370,46 @@ export function App() {
           : "Could not reach the local RAG service. Is `cargo run -- --serve` running?",
       );
     } finally {
+      activeJobIdRef.current = null;
       setSending(false);
+      setCancelling(false);
+      if (assistantId) {
+        const id = assistantId;
+        setThreads((prev) =>
+          prev.map((t) =>
+            t.id === threadId
+              ? {
+                  ...t,
+                  messages: t.messages
+                    .filter((m) => m.id !== id || m.content.trim().length > 0)
+                    .map((m) =>
+                      m.id === id && m.streaming ? { ...m, streaming: false } : m,
+                    ),
+                  updatedAt: Date.now(),
+                }
+              : t,
+          ),
+        );
+      }
     }
   };
+
+  const handleStop = useCallback(async () => {
+    const jobId = activeJobIdRef.current;
+    if (!jobId || cancelling) return;
+    setCancelling(true);
+    try {
+      await api.cancelChatJob(jobId);
+      // `cancelling` stays true until the job emits `cancelled` and the SSE loop exits.
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "Failed to stop generation";
+      // A race where generation finished just before Stop was clicked is benign.
+      if (!/already finished/i.test(message)) {
+        setChatError(message);
+      }
+      setCancelling(false);
+    }
+  }, [cancelling]);
 
   const handleDecideApproval = async (approvalId: string, approve: boolean) => {
     try {
@@ -320,9 +468,11 @@ export function App() {
           <ChatView
             thread={activeThread}
             sending={sending}
+            cancelling={cancelling}
             pendingApproval={pendingApproval}
             error={chatError}
             onSend={(m) => void handleSend(m)}
+            onStop={() => void handleStop()}
             onDecideApproval={handleDecideApproval}
             onOpenDocument={openDocumentPanel}
             onOpenSource={openSourcePanel}
