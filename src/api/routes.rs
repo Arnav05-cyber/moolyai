@@ -136,12 +136,13 @@ fn stream_event_from_chunk(
 ) -> ChatStreamEventDto {
     match chunk {
         ChatStreamChunk::Sources {
+            used_rag,
             effective_query,
             sources,
             source_numbers,
         } => ChatStreamEventDto::Meta {
             model: model_id.to_string(),
-            used_rag: true,
+            used_rag,
             effective_query,
             sources: map_sources(watched_folder, sources, source_numbers),
         },
@@ -287,6 +288,10 @@ pub async fn chat_stream(
         loop {
             tokio::select! {
                 biased;
+                _ = tx.closed() => {
+                    // Client disconnected: dropping `answer` cancels the model stream immediately.
+                    return;
+                }
                 Some(chunk) = chunk_rx.recv() => {
                     let evt = stream_event_from_chunk(chunk, &model_id, &watched_folder);
                     if tx.send(evt).await.is_err() {
@@ -312,8 +317,15 @@ pub async fn chat_stream(
                         Err(e) if e.downcast_ref::<StreamCancelled>().is_some() => {
                             ChatStreamEventDto::Cancelled
                         }
+                        Err(e) if e.downcast_ref::<BudgetExceeded>().is_some() => {
+                            ChatStreamEventDto::Error {
+                                error: e.to_string(),
+                                code: Some("budget_exceeded"),
+                            }
+                        }
                         Err(e) => ChatStreamEventDto::Error {
                             error: e.to_string(),
+                            code: None,
                         },
                     };
                     let _ = tx.send(terminal).await;
@@ -444,7 +456,9 @@ pub async fn start_chat_job(
                     &model_id,
                     resp,
                 );
-                job_store.set_done(&task_job_id, response).await;
+                // If cancellation was requested as the answer completed, the
+                // cancellation wins so /cancel's 200 response stays truthful.
+                job_store.finish_done(&task_job_id, response).await;
             }
             Some(Err(e)) => {
                 warn!(job_id = %task_job_id, error = %e, "Chat job failed");
@@ -583,6 +597,10 @@ pub async fn cancel_chat_job(
         CancelOutcome::Requested => Ok(Json(ActionAckDto {
             status: "cancelling",
             message: "Cancellation requested".to_string(),
+        })),
+        CancelOutcome::AlreadyRequested => Ok(Json(ActionAckDto {
+            status: "cancelling",
+            message: "Cancellation already requested".to_string(),
         })),
         CancelOutcome::AlreadyCancelled => Ok(Json(ActionAckDto {
             status: "cancelled",
@@ -2032,6 +2050,7 @@ mod settings_cache_tests {
         };
         let meta = stream_event_from_chunk(
             ChatStreamChunk::Sources {
+                used_rag: true,
                 effective_query: Some("query".to_string()),
                 sources: vec![chunk],
                 source_numbers: vec![1],
@@ -2055,6 +2074,37 @@ mod settings_cache_tests {
         assert_eq!(
             serde_json::to_value(&delta).expect("delta json"),
             serde_json::json!({"type": "delta", "text": "hi"})
+        );
+
+        let non_rag = stream_event_from_chunk(
+            ChatStreamChunk::Sources {
+                used_rag: false,
+                effective_query: None,
+                sources: Vec::new(),
+                source_numbers: Vec::new(),
+            },
+            "gemini-test",
+            Path::new("C:/assistant"),
+        );
+        let non_rag_json = serde_json::to_value(&non_rag).expect("non-rag meta json");
+        assert_eq!(non_rag_json["type"], "meta");
+        assert_eq!(non_rag_json["used_rag"], false);
+        assert_eq!(non_rag_json["sources"], serde_json::json!([]));
+
+        let budget_error = ChatStreamEventDto::Error {
+            error: "budget exceeded".to_string(),
+            code: Some("budget_exceeded"),
+        };
+        let error_json = serde_json::to_value(&budget_error).expect("error json");
+        assert_eq!(error_json["type"], "error");
+        assert_eq!(error_json["code"], "budget_exceeded");
+        assert_eq!(
+            serde_json::to_value(ChatStreamEventDto::Error {
+                error: "other".to_string(),
+                code: None,
+            })
+            .expect("error json"),
+            serde_json::json!({"type": "error", "error": "other"})
         );
     }
 }

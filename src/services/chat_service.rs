@@ -107,6 +107,7 @@ pub struct ChatResponse {
 pub enum ChatStreamChunk {
     /// Retrieved excerpts known before generation starts, with their 1-based citations.
     Sources {
+        used_rag: bool,
         effective_query: Option<String>,
         sources: Vec<RetrievedChunk>,
         source_numbers: Vec<usize>,
@@ -470,6 +471,7 @@ impl ChatService {
                         emit_stream_chunk(
                             events,
                             ChatStreamChunk::Sources {
+                                used_rag: cached.used_rag,
                                 effective_query: cached.effective_query.clone(),
                                 sources: cached.sources.clone(),
                                 source_numbers: cached.source_numbers.clone(),
@@ -516,13 +518,14 @@ impl ChatService {
         } else {
             None
         };
-        if let Some(numbers) = &source_numbers {
+        if events.is_some() {
             emit_stream_chunk(
                 events,
                 ChatStreamChunk::Sources {
+                    used_rag,
                     effective_query: effective_query.clone(),
                     sources: retrieved.clone(),
-                    source_numbers: numbers.clone(),
+                    source_numbers: source_numbers.clone().unwrap_or_default(),
                 },
             )
             .await?;
@@ -803,6 +806,7 @@ impl ChatService {
                         emit_stream_chunk(
                             events,
                             ChatStreamChunk::Sources {
+                                used_rag: cached.used_rag,
                                 effective_query: cached.effective_query.clone(),
                                 sources: cached.sources.clone(),
                                 source_numbers: cached.source_numbers.clone(),
@@ -844,18 +848,21 @@ impl ChatService {
             (None, Vec::new())
         };
 
-        if used_rag {
-            let source_numbers: Vec<usize> = (1..=sources.len()).collect();
-            emit_stream_chunk(
-                events,
-                ChatStreamChunk::Sources {
-                    effective_query: effective_query.clone(),
-                    sources: sources.clone(),
-                    source_numbers,
-                },
-            )
-            .await?;
-        }
+        let source_numbers: Vec<usize> = if used_rag {
+            (1..=sources.len()).collect()
+        } else {
+            Vec::new()
+        };
+        emit_stream_chunk(
+            events,
+            ChatStreamChunk::Sources {
+                used_rag,
+                effective_query: effective_query.clone(),
+                sources: sources.clone(),
+                source_numbers,
+            },
+        )
+        .await?;
 
         let context_block = if used_rag {
             format_context_for_prompt(&sources)

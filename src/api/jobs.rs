@@ -73,6 +73,7 @@ impl JobSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelOutcome {
     Requested,
+    AlreadyRequested,
     AlreadyCancelled,
     Finished,
     NotFound,
@@ -161,33 +162,58 @@ impl JobStore {
         }
     }
 
-    pub async fn set_awaiting_approval(&self, job_id: &str, approval: PendingApprovalDto) {
+    /// Show a pending approval and emit it, unless cancellation already won the race.
+    /// Returns `false` when the approval was not shown and the caller should clean it up.
+    pub async fn set_awaiting_approval(
+        &self,
+        job_id: &str,
+        approval: PendingApprovalDto,
+    ) -> bool {
         let mut jobs = self.jobs.lock().await;
-        if let Some(job) = jobs.get_mut(job_id) {
-            job.status = "awaiting_approval";
-            job.pending_approval = Some(approval.clone());
-            job.emit(ChatJobEventDto::Approval {
-                pending_approval: approval,
-            });
+        let Some(job) = jobs.get_mut(job_id) else {
+            return false;
+        };
+        if job.cancel_requested || job.status != "running" {
+            return false;
         }
+        job.status = "awaiting_approval";
+        job.pending_approval = Some(approval.clone());
+        job.emit(ChatJobEventDto::Approval {
+            pending_approval: approval,
+        });
+        true
     }
 
     pub async fn set_running(&self, job_id: &str) {
         let mut jobs = self.jobs.lock().await;
         if let Some(job) = jobs.get_mut(job_id) {
+            if job.cancel_requested || job.status != "awaiting_approval" {
+                return;
+            }
             job.status = "running";
             job.pending_approval = None;
             job.emit(ChatJobEventDto::Running);
         }
     }
 
-    pub async fn set_done(&self, job_id: &str, response: ChatResponseDto) {
+    /// Mark a completed answer as done, unless cancellation was requested while
+    /// the final turn was finishing; in that case cancellation wins.
+    pub async fn finish_done(&self, job_id: &str, response: ChatResponseDto) {
         let mut jobs = self.jobs.lock().await;
         if let Some(job) = jobs.get_mut(job_id) {
-            job.status = "done";
-            job.pending_approval = None;
-            job.response = Some(response.clone());
-            job.emit(ChatJobEventDto::Done { response });
+            if job.cancel_requested {
+                job.status = "cancelled";
+                job.pending_approval = None;
+                job.response = None;
+                job.error = None;
+                let partial_answer = job.partial_answer.clone();
+                job.emit(ChatJobEventDto::Cancelled { partial_answer });
+            } else {
+                job.status = "done";
+                job.pending_approval = None;
+                job.response = Some(response.clone());
+                job.emit(ChatJobEventDto::Done { response });
+            }
         }
     }
 
@@ -220,6 +246,9 @@ impl JobStore {
                 return CancelOutcome::NotFound;
             };
             match job.status {
+                "running" | "awaiting_approval" if job.cancel_requested => {
+                    (CancelOutcome::AlreadyRequested, None)
+                }
                 "running" | "awaiting_approval" => {
                     job.cancel_requested = true;
                     let _ = job.cancel.send(true);
@@ -292,7 +321,8 @@ impl ConfirmationHandler for ApiConfirmationHandler {
                 .register_approval(approval_id.clone(), tx)
                 .await;
 
-            self.store
+            let shown = self
+                .store
                 .set_awaiting_approval(
                     &self.job_id,
                     PendingApprovalDto {
@@ -305,6 +335,11 @@ impl ConfirmationHandler for ApiConfirmationHandler {
                     },
                 )
                 .await;
+            if !shown {
+                // Cancellation won before the approval could be surfaced.
+                self.store.remove_approval(&approval_id).await;
+                return false;
+            }
 
             // Wait up to 5 minutes for user approval; reject automatically on timeout.
             let approved = tokio::time::timeout(Duration::from_secs(300), rx)
@@ -363,7 +398,7 @@ mod tests {
         store.push_delta(&job_id, "Hel".to_string()).await;
         store.push_delta(&job_id, "lo".to_string()).await;
         store
-            .set_done(&job_id, sample_response("Hello"))
+            .finish_done(&job_id, sample_response("Hello"))
             .await;
 
         let first = rx.recv().await.expect("delta 1");
@@ -415,6 +450,11 @@ mod tests {
         store.push_delta(&job_id, "partial".to_string()).await;
 
         assert_eq!(store.cancel_job(&job_id).await, CancelOutcome::Requested);
+        // Repeated cancel calls while the task is still winding down are idempotent.
+        assert_eq!(
+            store.cancel_job(&job_id).await,
+            CancelOutcome::AlreadyRequested
+        );
         assert!(*cancel_rx.borrow());
         cancel_rx.changed().await.expect("cancel signal");
 
@@ -443,14 +483,16 @@ mod tests {
         assert_eq!(store.cancel_job("missing").await, CancelOutcome::NotFound);
 
         let done_id = store.create_job().await;
-        store.set_done(&done_id, sample_response("done")).await;
+        store.finish_done(&done_id, sample_response("done")).await;
         assert_eq!(store.cancel_job(&done_id).await, CancelOutcome::Finished);
 
         let waiting_id = store.create_job().await;
         let (mut rx, _) = store.subscribe(&waiting_id).await.expect("subscribed");
-        store
-            .set_awaiting_approval(&waiting_id, sample_approval())
-            .await;
+        assert!(
+            store
+                .set_awaiting_approval(&waiting_id, sample_approval())
+                .await
+        );
         let approval_event = rx.recv().await.expect("approval event");
         assert!(matches!(
             approval_event.event,
@@ -468,6 +510,48 @@ mod tests {
         assert!(snapshot.pending_approval.is_none());
         let job = store.get_job(&waiting_id).await.expect("job");
         assert_eq!(job.status, "awaiting_approval");
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_over_late_approval_and_late_completion() {
+        let store = JobStore::new();
+
+        // Cancellation before an approval can be surfaced suppresses the approval event.
+        let late_approval_id = store.create_job().await;
+        let (mut approval_events, _) = store.subscribe(&late_approval_id).await.expect("events");
+        assert_eq!(
+            store.cancel_job(&late_approval_id).await,
+            CancelOutcome::Requested
+        );
+        assert!(
+            !store
+                .set_awaiting_approval(&late_approval_id, sample_approval())
+                .await
+        );
+        store.set_running(&late_approval_id).await;
+        assert!(approval_events.try_recv().is_err());
+
+        // Cancellation requested as the answer completes emits Cancelled, not Done.
+        let late_done_id = store.create_job().await;
+        let (mut done_events, _) = store.subscribe(&late_done_id).await.expect("events");
+        store.push_delta(&late_done_id, "partial".to_string()).await;
+        assert_eq!(
+            store.cancel_job(&late_done_id).await,
+            CancelOutcome::Requested
+        );
+        store
+            .finish_done(&late_done_id, sample_response("late answer"))
+            .await;
+        let delta = done_events.recv().await.expect("delta");
+        assert!(matches!(delta.event, ChatJobEventDto::Delta { .. }));
+        let terminal = done_events.recv().await.expect("cancelled");
+        assert!(matches!(
+            terminal.event,
+            ChatJobEventDto::Cancelled { ref partial_answer } if partial_answer == "partial"
+        ));
+        let job = store.get_job(&late_done_id).await.expect("job");
+        assert_eq!(job.status, "cancelled");
+        assert!(job.response.is_none());
     }
 
     #[test]
