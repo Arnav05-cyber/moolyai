@@ -1,9 +1,13 @@
 use std::collections::VecDeque;
 
 use anyhow::Result;
+use futures_util::StreamExt;
+use rig_agent::agent::{MultiTurnStreamItem, StreamingResult};
 use rig_agent::prelude::*;
+use rig_agent::streaming::{Item, StreamEvent};
 use rig_core::operation;
 use rig_core::DynModel;
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::actions::ActionService;
@@ -96,6 +100,71 @@ pub struct ChatResponse {
     pub output_tokens: u64,
     pub cached: bool,
     pub budget_warning: Option<String>,
+}
+
+/// Incremental events emitted while a chat completion is streaming.
+#[derive(Debug, Clone)]
+pub enum ChatStreamChunk {
+    /// Retrieved excerpts known before generation starts, with their 1-based citations.
+    Sources {
+        effective_query: Option<String>,
+        sources: Vec<RetrievedChunk>,
+        source_numbers: Vec<usize>,
+    },
+    /// A streamed assistant text fragment.
+    Text(String),
+    /// The provider retried a provisional model turn; discard emitted text.
+    Reset,
+}
+
+/// Raised when the stream consumer disconnects; the in-flight model call is dropped.
+#[derive(Debug)]
+pub struct StreamCancelled;
+
+impl std::fmt::Display for StreamCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Chat stream cancelled")
+    }
+}
+
+impl std::error::Error for StreamCancelled {}
+
+async fn emit_stream_chunk(
+    events: &mut Option<&mut mpsc::Sender<ChatStreamChunk>>,
+    chunk: ChatStreamChunk,
+) -> Result<()> {
+    if let Some(tx) = events.as_mut() {
+        tx.send(chunk)
+            .await
+            .map_err(|_| anyhow::Error::new(StreamCancelled))?;
+    }
+    Ok(())
+}
+
+/// Drive a Rig agent stream, forwarding text deltas and returning the terminal response.
+/// Dropping the consumer channel cancels the run before usage/cache accounting happens.
+async fn drive_agent_stream(
+    mut stream: StreamingResult,
+    events: &mut Option<&mut mpsc::Sender<ChatStreamChunk>>,
+) -> Result<rig_agent::agent::PromptResponse> {
+    let mut final_response = None;
+    while let Some(item) = stream.next().await {
+        match item? {
+            MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
+                text, ..
+            })) => {
+                emit_stream_chunk(events, ChatStreamChunk::Text(text)).await?;
+            }
+            MultiTurnStreamItem::ModelTurnRetried { .. } => {
+                emit_stream_chunk(events, ChatStreamChunk::Reset).await?;
+            }
+            MultiTurnStreamItem::FinalResponse(response) => {
+                final_response = Some(response);
+            }
+            _ => {}
+        }
+    }
+    final_response.ok_or_else(|| anyhow::anyhow!("Chat stream ended without a final response"))
 }
 
 const PROMPT_VERSION: &str = "folio-v3-2026-12";
@@ -295,6 +364,63 @@ impl ChatService {
         path_prefix: Option<&str>,
         model_key: &str,
     ) -> Result<ChatResponse> {
+        let mut events = None;
+        self.answer_with_actions_inner(
+            question,
+            history,
+            model_override,
+            actions,
+            top_k,
+            file_type,
+            path_prefix,
+            model_key,
+            &mut events,
+        )
+        .await
+    }
+
+    /// Streaming variant of [`Self::answer_with_actions`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_with_actions_stream(
+        &self,
+        question: &str,
+        history: &ConversationHistory,
+        model_override: Option<CompletionModel>,
+        actions: ActionService,
+        top_k: i64,
+        file_type: Option<&str>,
+        path_prefix: Option<&str>,
+        model_key: &str,
+        events: &mut mpsc::Sender<ChatStreamChunk>,
+    ) -> Result<ChatResponse> {
+        let mut events = Some(events);
+        self.answer_with_actions_inner(
+            question,
+            history,
+            model_override,
+            actions,
+            top_k,
+            file_type,
+            path_prefix,
+            model_key,
+            &mut events,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn answer_with_actions_inner(
+        &self,
+        question: &str,
+        history: &ConversationHistory,
+        model_override: Option<CompletionModel>,
+        actions: ActionService,
+        top_k: i64,
+        file_type: Option<&str>,
+        path_prefix: Option<&str>,
+        model_key: &str,
+        events: &mut Option<&mut mpsc::Sender<ChatStreamChunk>>,
+    ) -> Result<ChatResponse> {
         let model = model_override.unwrap_or_else(|| self.model.clone());
         let used_rag = needs_retrieval(question);
         self.cache.sync_persisted_corpus().await;
@@ -340,6 +466,19 @@ impl ChatService {
                     .cached_response(key, "agent", model_key, &workspace_path)
                     .await
                 {
+                    if events.is_some() {
+                        emit_stream_chunk(
+                            events,
+                            ChatStreamChunk::Sources {
+                                effective_query: cached.effective_query.clone(),
+                                sources: cached.sources.clone(),
+                                source_numbers: cached.source_numbers.clone(),
+                            },
+                        )
+                        .await?;
+                        emit_stream_chunk(events, ChatStreamChunk::Text(cached.answer.clone()))
+                            .await?;
+                    }
                     return Ok(cached);
                 }
                 Some(guard)
@@ -372,9 +511,27 @@ impl ChatService {
             (None, Vec::new())
         };
 
+        let source_numbers = if used_rag {
+            Some(source_registry.register(&retrieved).await)
+        } else {
+            None
+        };
+        if let Some(numbers) = &source_numbers {
+            emit_stream_chunk(
+                events,
+                ChatStreamChunk::Sources {
+                    effective_query: effective_query.clone(),
+                    sources: retrieved.clone(),
+                    source_numbers: numbers.clone(),
+                },
+            )
+            .await?;
+        }
         let context_block = if used_rag && !retrieved.is_empty() {
-            let numbers = source_registry.register(&retrieved).await;
-            format_context_for_prompt_numbered(&retrieved, &numbers)
+            format_context_for_prompt_numbered(
+                &retrieved,
+                source_numbers.as_deref().unwrap_or(&[]),
+            )
         } else {
             "<retrieved_context>\nNo document excerpts were pre-loaded for this message. Call search_knowledge_base, list_workspace_files, or read_document if you need information from the user's files.\n</retrieved_context>".to_string()
         };
@@ -455,7 +612,11 @@ impl ChatService {
             })
             .build();
 
-        let response = agent.prompt(prompt).await?;
+        let response = if events.is_some() {
+            drive_agent_stream(agent.prompt(prompt).stream(), events).await?
+        } else {
+            agent.prompt(prompt).await?
+        };
         let answer = response.output().to_string();
         let input_tokens = response.usage.input_tokens.unwrap_or(0);
         let output_tokens = response.usage.output_tokens.unwrap_or(0);
@@ -533,6 +694,7 @@ impl ChatService {
 
     /// Lightweight RAG-only completion used by the Folio HTTP API prototype
     /// (omits mutating action-agent tools and accepts per-request model/top_k overrides).
+    #[allow(clippy::too_many_arguments)]
     pub async fn answer_rag_only(
         &self,
         question: &str,
@@ -542,6 +704,59 @@ impl ChatService {
         file_type: Option<&str>,
         path_prefix: Option<&str>,
         model_key: &str,
+    ) -> Result<ChatResponse> {
+        let mut events = None;
+        self.answer_rag_only_inner(
+            question,
+            history,
+            model_override,
+            top_k,
+            file_type,
+            path_prefix,
+            model_key,
+            &mut events,
+        )
+        .await
+    }
+
+    /// Streaming variant of [`Self::answer_rag_only`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_rag_only_stream(
+        &self,
+        question: &str,
+        history: &ConversationHistory,
+        model_override: Option<CompletionModel>,
+        top_k: i64,
+        file_type: Option<&str>,
+        path_prefix: Option<&str>,
+        model_key: &str,
+        events: &mut mpsc::Sender<ChatStreamChunk>,
+    ) -> Result<ChatResponse> {
+        let mut events = Some(events);
+        self.answer_rag_only_inner(
+            question,
+            history,
+            model_override,
+            top_k,
+            file_type,
+            path_prefix,
+            model_key,
+            &mut events,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn answer_rag_only_inner(
+        &self,
+        question: &str,
+        history: &ConversationHistory,
+        model_override: Option<CompletionModel>,
+        top_k: i64,
+        file_type: Option<&str>,
+        path_prefix: Option<&str>,
+        model_key: &str,
+        events: &mut Option<&mut mpsc::Sender<ChatStreamChunk>>,
     ) -> Result<ChatResponse> {
         let model = model_override.unwrap_or_else(|| self.model.clone());
         let used_rag = needs_retrieval(question);
@@ -584,6 +799,19 @@ impl ChatService {
                     .cached_response(key, "rag", model_key, &workspace_path)
                     .await
                 {
+                    if events.is_some() {
+                        emit_stream_chunk(
+                            events,
+                            ChatStreamChunk::Sources {
+                                effective_query: cached.effective_query.clone(),
+                                sources: cached.sources.clone(),
+                                source_numbers: cached.source_numbers.clone(),
+                            },
+                        )
+                        .await?;
+                        emit_stream_chunk(events, ChatStreamChunk::Text(cached.answer.clone()))
+                            .await?;
+                    }
                     return Ok(cached);
                 }
                 Some(guard)
@@ -615,6 +843,19 @@ impl ChatService {
             debug!(question = %question, "Bypassing retrieval for conversational/meta message");
             (None, Vec::new())
         };
+
+        if used_rag {
+            let source_numbers: Vec<usize> = (1..=sources.len()).collect();
+            emit_stream_chunk(
+                events,
+                ChatStreamChunk::Sources {
+                    effective_query: effective_query.clone(),
+                    sources: sources.clone(),
+                    source_numbers,
+                },
+            )
+            .await?;
+        }
 
         let context_block = if used_rag {
             format_context_for_prompt(&sources)
@@ -653,7 +894,11 @@ Grounding & Security Rules:
             .preamble(RAG_ONLY_PREAMBLE)
             .build();
 
-        let response = agent.prompt(prompt).await?;
+        let response = if events.is_some() {
+            drive_agent_stream(agent.prompt(prompt).stream(), events).await?
+        } else {
+            agent.prompt(prompt).await?
+        };
         let answer = response.output().to_string();
         let input_tokens = response.usage.input_tokens.unwrap_or(0);
         let output_tokens = response.usage.output_tokens.unwrap_or(0);
@@ -1085,6 +1330,87 @@ mod tests {
         assert!(needs_retrieval("What did I write about Kafka?"));
         assert!(needs_retrieval("Compare the two research papers."));
         assert!(needs_retrieval("can you delete my notes about Kafka?"));
+    }
+
+    #[tokio::test]
+    async fn agent_stream_emits_text_deltas_and_final_usage() {
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        let model = MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("Hel"),
+            MockStreamEvent::text("lo"),
+            MockStreamEvent::final_response(usage_tokens(11, 3)),
+        ]]);
+        let agent = AgentBuilder::new(model).build();
+        let (mut tx, mut rx) = mpsc::channel(8);
+        let mut events = Some(&mut tx);
+        let response = drive_agent_stream(agent.prompt("Hi").stream(), &mut events)
+            .await
+            .expect("mock stream completes");
+        drop(tx);
+
+        let mut chunks = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            chunks.push(chunk);
+        }
+        let text: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                ChatStreamChunk::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert_eq!(response.output().to_string(), "Hello");
+        assert_eq!(response.usage.input_tokens, Some(11));
+        assert_eq!(response.usage.output_tokens, Some(3));
+    }
+
+    #[tokio::test]
+    async fn agent_stream_cancels_before_final_accounting_when_consumer_closes() {
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        let model = MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("partial"),
+            MockStreamEvent::text("never delivered"),
+            MockStreamEvent::final_response(usage_tokens(99, 99)),
+        ]]);
+        let agent = AgentBuilder::new(model).build();
+        let (mut tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let mut events = Some(&mut tx);
+        let err = match drive_agent_stream(agent.prompt("Hi").stream(), &mut events).await {
+            Ok(_) => panic!("closed consumer should cancel the stream"),
+            Err(err) => err,
+        };
+        assert!(
+            err.downcast_ref::<StreamCancelled>().is_some(),
+            "expected cancellation error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_stream_propagates_provider_error() {
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        let model = MockCompletionModel::from_stream_turns([[MockStreamEvent::text("par"),
+            MockStreamEvent::error("provider exploded")]]);
+        let agent = AgentBuilder::new(model).build();
+        let (mut tx, mut rx) = mpsc::channel(8);
+        let mut events = Some(&mut tx);
+        let err = match drive_agent_stream(agent.prompt("Hi").stream(), &mut events).await {
+            Ok(_) => panic!("provider error should fail the stream"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("provider exploded"), "got: {err}");
+        assert!(rx.try_recv().is_ok(), "partial delta should be forwarded before the error");
+    }
+
+    fn usage_tokens(input: u64, output: u64) -> rig_core::completion::Usage {
+        let mut usage = rig_core::completion::Usage::default();
+        usage.input_tokens = Some(input);
+        usage.output_tokens = Some(output);
+        usage
     }
 
     #[test]

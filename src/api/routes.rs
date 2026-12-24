@@ -1,11 +1,16 @@
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::Response;
 use axum::Json;
+use futures_util::{stream, Stream};
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -22,7 +27,7 @@ use crate::extractors::{extract_from_bytes, SupportedFormat};
 use crate::repository::chunk_repository::RetrievedChunk;
 use crate::runtime::{self, AVAILABLE_MODELS};
 use crate::scheduler::{self, ReportSchedule};
-use crate::services::chat_service::ConversationHistory;
+use crate::services::chat_service::{ChatResponse, ChatStreamChunk, ConversationHistory, StreamCancelled};
 use crate::services::document_service::normalize_path_str;
 use crate::services::rag_service::RetrievalTuning;
 
@@ -101,6 +106,47 @@ fn map_sources(
             }
         })
         .collect()
+}
+
+fn map_chat_response(
+    watched_folder: &Path,
+    model_id: &str,
+    resp: ChatResponse,
+    touched_paths: Vec<String>,
+) -> ChatResponseDto {
+    ChatResponseDto {
+        answer: resp.answer,
+        used_rag: resp.used_rag,
+        effective_query: resp.effective_query,
+        model: model_id.to_string(),
+        sources: map_sources(watched_folder, resp.sources, resp.source_numbers),
+        touched_paths,
+        input_tokens: resp.input_tokens,
+        output_tokens: resp.output_tokens,
+        cached: resp.cached,
+        budget_warning: resp.budget_warning,
+    }
+}
+
+fn stream_event_from_chunk(
+    chunk: ChatStreamChunk,
+    model_id: &str,
+    watched_folder: &Path,
+) -> ChatStreamEventDto {
+    match chunk {
+        ChatStreamChunk::Sources {
+            effective_query,
+            sources,
+            source_numbers,
+        } => ChatStreamEventDto::Meta {
+            model: model_id.to_string(),
+            used_rag: true,
+            effective_query,
+            sources: map_sources(watched_folder, sources, source_numbers),
+        },
+        ChatStreamChunk::Text(text) => ChatStreamEventDto::Delta { text },
+        ChatStreamChunk::Reset => ChatStreamEventDto::Reset,
+    }
 }
 
 fn build_action_service(
@@ -193,18 +239,109 @@ pub async fn chat(
         Err(e) => return Err(e.into()),
     };
 
-    Ok(Json(ChatResponseDto {
-        answer: resp.answer,
-        used_rag: resp.used_rag,
-        effective_query: resp.effective_query,
-        model: model_id,
-        sources: map_sources(&settings.watched_folder, resp.sources, resp.source_numbers),
-        touched_paths: Vec::new(),
-        input_tokens: resp.input_tokens,
-        output_tokens: resp.output_tokens,
-        cached: resp.cached,
-        budget_warning: resp.budget_warning,
-    }))
+    Ok(Json(map_chat_response(
+        &settings.watched_folder,
+        &model_id,
+        resp,
+        Vec::new(),
+    )))
+}
+
+/// Streaming RAG-only chat over Server-Sent Events (`meta`, `delta`, `reset`, `done`, `error`, `cancelled`).
+pub async fn chat_stream(
+    State(state): State<AppState>,
+    Json(req): Json<ChatRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let message = req.message.trim().to_string();
+    if message.is_empty() {
+        return Err(ApiError::bad_request("Message must not be empty"));
+    }
+
+    let settings = state.runtime.settings.read().await.clone();
+    let top_k = req.top_k.unwrap_or(settings.retrieval_top_k).clamp(1, 15);
+    let model_id = req
+        .model
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&settings.completion_model)
+        .to_string();
+
+    let completion_model = state.gemini_provider.completion(&model_id).erase();
+    let history = build_history(req.history);
+    let chat_service = state.chat_service.clone();
+    let watched_folder = settings.watched_folder.clone();
+    let file_type = req.file_type;
+    let path_prefix = req.path_prefix;
+
+    let (tx, rx) = mpsc::channel::<ChatStreamEventDto>(128);
+    tokio::spawn(async move {
+        let (mut chunk_tx, mut chunk_rx) = mpsc::channel::<ChatStreamChunk>(64);
+        let mut answer = Box::pin(chat_service.answer_rag_only_stream(
+            &message,
+            &history,
+            Some(completion_model),
+            top_k,
+            file_type.as_deref(),
+            path_prefix.as_deref(),
+            &model_id,
+            &mut chunk_tx,
+        ));
+
+        loop {
+            tokio::select! {
+                biased;
+                Some(chunk) = chunk_rx.recv() => {
+                    let evt = stream_event_from_chunk(chunk, &model_id, &watched_folder);
+                    if tx.send(evt).await.is_err() {
+                        // Client disconnected: dropping `answer` cancels the model stream.
+                        return;
+                    }
+                }
+                result = &mut answer => {
+                    while let Ok(chunk) = chunk_rx.try_recv() {
+                        let evt = stream_event_from_chunk(chunk, &model_id, &watched_folder);
+                        if tx.send(evt).await.is_err() {
+                            return;
+                        }
+                    }
+                    let terminal = match result {
+                        Ok(resp) => ChatStreamEventDto::Done {
+                            response: map_chat_response(
+                                &watched_folder,
+                                &model_id,
+                                resp,
+                                Vec::new(),
+                            ),
+                        },
+                        Err(e) if e.downcast_ref::<StreamCancelled>().is_some() => {
+                            ChatStreamEventDto::Cancelled
+                        }
+                        Err(e) => ChatStreamEventDto::Error {
+                            error: e.to_string(),
+                        },
+                    };
+                    let _ = tx.send(terminal).await;
+                    return;
+                }
+            }
+        }
+    });
+
+    let event_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|event| {
+            let data = serde_json::to_string(&event)
+                .unwrap_or_else(|_| r#"{"type":"error","error":"stream serialization failed"}"#.to_string());
+            let item = Ok::<_, Infallible>(Event::default().data(data));
+            (item, rx)
+        })
+    });
+
+    Ok(Sse::new(event_stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    ))
 }
 
 /// Start an async tool-enabled chat job (supports PDF/doc editing with interactive user approval).
@@ -1714,5 +1851,55 @@ mod settings_cache_tests {
         let mut rrf = settings();
         rrf.rrf_k += 1.0;
         assert!(base.differs(&TuningFingerprint::from_settings(&rrf)));
+    }
+
+    #[test]
+    fn stream_chunk_events_serialize_with_type_tags() {
+        use super::{stream_event_from_chunk, ChatStreamEventDto};
+        use crate::repository::chunk_repository::RetrievedChunk;
+        use crate::services::chat_service::ChatStreamChunk;
+        use std::path::Path;
+        use uuid::Uuid;
+
+        let chunk = RetrievedChunk {
+            chunk_id: Uuid::new_v4(),
+            document_id: Uuid::new_v4(),
+            file_name: "lecture.pdf".to_string(),
+            file_path: "C:/assistant/lecture.pdf".to_string(),
+            file_type: Some("pdf".to_string()),
+            chunk_index: 0,
+            content: "matched excerpt".to_string(),
+            section_label: Some("Page 2".to_string()),
+            heading: None,
+            vector_distance: Some(0.2),
+            fts_rank: None,
+            rrf_score: 0.4,
+        };
+        let meta = stream_event_from_chunk(
+            ChatStreamChunk::Sources {
+                effective_query: Some("query".to_string()),
+                sources: vec![chunk],
+                source_numbers: vec![1],
+            },
+            "gemini-test",
+            Path::new("C:/assistant"),
+        );
+        let json = serde_json::to_value(&meta).expect("meta json");
+        assert_eq!(json["type"], "meta");
+        assert_eq!(json["model"], "gemini-test");
+        assert_eq!(json["used_rag"], true);
+        assert_eq!(json["sources"][0]["file_path"], "lecture.pdf");
+        assert_eq!(json["sources"][0]["source_number"], 1);
+
+        let delta = stream_event_from_chunk(
+            ChatStreamChunk::Text("hi".to_string()),
+            "gemini-test",
+            Path::new("C:/assistant"),
+        );
+        let _: &ChatStreamEventDto = &delta;
+        assert_eq!(
+            serde_json::to_value(&delta).expect("delta json"),
+            serde_json::json!({"type": "delta", "text": "hi"})
+        );
     }
 }

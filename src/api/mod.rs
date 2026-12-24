@@ -63,6 +63,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(routes::health))
         .route("/api/chat", post(routes::chat))
+        .route("/api/chat/stream", post(routes::chat_stream))
         .route("/api/chat/jobs", post(routes::start_chat_job))
         .route("/api/chat/jobs/{id}", get(routes::get_chat_job))
         .route("/api/approvals/{id}", post(routes::decide_approval))

@@ -60,6 +60,29 @@ pub struct ChatResponseDto {
     pub budget_warning: Option<String>,
 }
 
+/// Server-sent events for incremental RAG chat (`POST /api/chat/stream`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatStreamEventDto {
+    Meta {
+        model: String,
+        used_rag: bool,
+        effective_query: Option<String>,
+        sources: Vec<SourceDto>,
+    },
+    Delta {
+        text: String,
+    },
+    Reset,
+    Done {
+        response: ChatResponseDto,
+    },
+    Error {
+        error: String,
+    },
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingApprovalDto {
     pub id: String,
