@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::Response;
 use axum::Json;
 use futures_util::{stream, Stream};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -33,7 +33,9 @@ use crate::services::rag_service::RetrievalTuning;
 
 use super::dto::*;
 use super::errors::ApiError;
-use super::jobs::ApiConfirmationHandler;
+use super::jobs::{
+    ApiConfirmationHandler, CancelOutcome, JobSnapshot, JobStore,
+};
 use super::AppState;
 
 fn build_history(items: Vec<ChatMessageDto>) -> ConversationHistory {
@@ -112,7 +114,6 @@ fn map_chat_response(
     watched_folder: &Path,
     model_id: &str,
     resp: ChatResponse,
-    touched_paths: Vec<String>,
 ) -> ChatResponseDto {
     ChatResponseDto {
         answer: resp.answer,
@@ -120,7 +121,7 @@ fn map_chat_response(
         effective_query: resp.effective_query,
         model: model_id.to_string(),
         sources: map_sources(watched_folder, resp.sources, resp.source_numbers),
-        touched_paths,
+        touched_paths: resp.touched_paths,
         input_tokens: resp.input_tokens,
         output_tokens: resp.output_tokens,
         cached: resp.cached,
@@ -239,12 +240,7 @@ pub async fn chat(
         Err(e) => return Err(e.into()),
     };
 
-    Ok(Json(map_chat_response(
-        &settings.watched_folder,
-        &model_id,
-        resp,
-        Vec::new(),
-    )))
+    Ok(Json(map_chat_response(&settings.watched_folder, &model_id, resp)))
 }
 
 /// Streaming RAG-only chat over Server-Sent Events (`meta`, `delta`, `reset`, `done`, `error`, `cancelled`).
@@ -311,7 +307,6 @@ pub async fn chat_stream(
                                 &watched_folder,
                                 &model_id,
                                 resp,
-                                Vec::new(),
                             ),
                         },
                         Err(e) if e.downcast_ref::<StreamCancelled>().is_some() => {
@@ -344,6 +339,18 @@ pub async fn chat_stream(
     ))
 }
 
+async fn wait_for_cancellation(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            // The job was removed; stop waiting without cancelling.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Start an async tool-enabled chat job (supports PDF/doc editing with interactive user approval).
 pub async fn start_chat_job(
     State(state): State<AppState>,
@@ -365,6 +372,11 @@ pub async fn start_chat_job(
         .to_string();
 
     let job_id = state.jobs.create_job().await;
+    let mut cancel_rx = state
+        .jobs
+        .cancel_receiver(&job_id)
+        .await
+        .ok_or_else(|| ApiError::internal("Failed to initialize chat job cancellation"))?;
     let job_store = state.jobs.clone();
     let confirmer: Arc<dyn ConfirmationHandler> =
         Arc::new(ApiConfirmationHandler::new(job_id.clone(), job_store.clone()));
@@ -380,8 +392,26 @@ pub async fn start_chat_job(
     let watched_folder = settings.watched_folder.clone();
 
     tokio::spawn(async move {
-        match chat_service
-            .answer_with_actions(
+        let (mut chunk_tx, mut chunk_rx) = mpsc::channel::<ChatStreamChunk>(64);
+        let forward_store = job_store.clone();
+        let forward_job_id = task_job_id.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(chunk) = chunk_rx.recv().await {
+                match chunk {
+                    ChatStreamChunk::Text(text) => {
+                        forward_store.push_delta(&forward_job_id, text).await;
+                    }
+                    ChatStreamChunk::Reset => {
+                        forward_store.reset_partial(&forward_job_id).await;
+                    }
+                    // Sources are surfaced in the final ChatResponseDto once citations are filtered.
+                    ChatStreamChunk::Sources { .. } => {}
+                }
+            }
+        });
+
+        let result = {
+            let mut answer = Box::pin(chat_service.answer_with_actions_stream(
                 &message,
                 &history,
                 Some(completion_model),
@@ -390,33 +420,33 @@ pub async fn start_chat_job(
                 file_type.as_deref(),
                 path_prefix.as_deref(),
                 &model_id,
-            )
-            .await
-        {
-            Ok(resp) => {
-                job_store
-                    .set_done(
-                        &task_job_id,
-                        ChatResponseDto {
-                            answer: resp.answer,
-                            used_rag: resp.used_rag,
-                            effective_query: resp.effective_query,
-                            model: model_id.clone(),
-                            sources: map_sources(
-                                &watched_folder,
-                                resp.sources,
-                                resp.source_numbers,
-                            ),
-                            touched_paths: resp.touched_paths,
-                            input_tokens: resp.input_tokens,
-                            output_tokens: resp.output_tokens,
-                            cached: resp.cached,
-                            budget_warning: resp.budget_warning,
-                        },
-                    )
-                    .await;
+                &mut chunk_tx,
+            ));
+            tokio::select! {
+                biased;
+                _ = wait_for_cancellation(&mut cancel_rx) => None,
+                result = &mut answer => Some(result),
             }
-            Err(e) => {
+            // `answer` is dropped here, cancelling the in-flight model stream before
+            // usage/cache accounting can run.
+        };
+        drop(chunk_tx);
+        let _ = forwarder.await;
+
+        match result {
+            None => {
+                info!(job_id = %task_job_id, "Chat job cancelled");
+                job_store.set_cancelled(&task_job_id).await;
+            }
+            Some(Ok(resp)) => {
+                let response = map_chat_response(
+                    &watched_folder,
+                    &model_id,
+                    resp,
+                );
+                job_store.set_done(&task_job_id, response).await;
+            }
+            Some(Err(e)) => {
                 warn!(job_id = %task_job_id, error = %e, "Chat job failed");
                 job_store.set_error(&task_job_id, e.to_string()).await;
             }
@@ -436,6 +466,131 @@ pub async fn get_chat_job(
         .await
         .map(Json)
         .ok_or_else(|| ApiError::not_found("Chat job not found"))
+}
+
+struct JobEventStream {
+    job_id: String,
+    store: JobStore,
+    receiver: broadcast::Receiver<ChatJobEventEnvelope>,
+    last_seq: u64,
+    pending_snapshot: Option<JobSnapshot>,
+    finished: bool,
+}
+
+impl JobEventStream {
+    async fn next_envelope(&mut self) -> Option<ChatJobEventEnvelope> {
+        loop {
+            if let Some(snapshot) = self.pending_snapshot.take() {
+                let seq = snapshot.seq;
+                let terminal = matches!(snapshot.status, "done" | "error" | "cancelled");
+                let envelope = snapshot.into_envelope();
+                self.last_seq = seq;
+                if terminal {
+                    self.finished = true;
+                }
+                return Some(envelope);
+            }
+            if self.finished {
+                return None;
+            }
+            match self.receiver.recv().await {
+                Ok(envelope) => {
+                    if envelope.seq <= self.last_seq {
+                        continue;
+                    }
+                    self.last_seq = envelope.seq;
+                    if matches!(
+                        envelope.event,
+                        ChatJobEventDto::Done { .. }
+                            | ChatJobEventDto::Error { .. }
+                            | ChatJobEventDto::Cancelled { .. }
+                    ) {
+                        self.finished = true;
+                    }
+                    return Some(envelope);
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(
+                        job_id = %self.job_id,
+                        skipped,
+                        "Chat job event subscriber lagged; resyncing from snapshot"
+                    );
+                    // Re-snapshot under the store lock; dedup with `last_seq` skips
+                    // any still-buffered events already folded into the snapshot.
+                    match self.store.snapshot(&self.job_id).await {
+                        Some(snapshot) => self.pending_snapshot = Some(snapshot),
+                        None => return None,
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    if let Some(snapshot) = self.store.snapshot(&self.job_id).await {
+                        if snapshot.seq > self.last_seq {
+                            self.pending_snapshot = Some(snapshot);
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Stream incremental job events (`snapshot`, `delta`, `reset`, `approval`, `running`, `done`,
+/// `error`, `cancelled`) over SSE. Starts with a snapshot so reconnecting clients can resync.
+pub async fn stream_chat_job_events(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let (receiver, snapshot) = state
+        .jobs
+        .subscribe(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("Chat job not found"))?;
+
+    let stream_state = JobEventStream {
+        job_id: id,
+        store: state.jobs.clone(),
+        receiver,
+        last_seq: 0,
+        pending_snapshot: Some(snapshot),
+        finished: false,
+    };
+
+    let event_stream = stream::unfold(stream_state, |mut st| async move {
+        st.next_envelope().await.map(|envelope| {
+            let data = serde_json::to_string(&envelope).unwrap_or_else(|_| {
+                r#"{"seq":0,"type":"error","error":"event serialization failed"}"#.to_string()
+            });
+            let item = Ok::<_, Infallible>(Event::default().data(data));
+            (item, st)
+        })
+    });
+
+    Ok(Sse::new(event_stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    ))
+}
+
+/// Request cancellation of a running or approval-waiting chat job.
+pub async fn cancel_chat_job(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ActionAckDto>, ApiError> {
+    match state.jobs.cancel_job(&id).await {
+        CancelOutcome::Requested => Ok(Json(ActionAckDto {
+            status: "cancelling",
+            message: "Cancellation requested".to_string(),
+        })),
+        CancelOutcome::AlreadyCancelled => Ok(Json(ActionAckDto {
+            status: "cancelled",
+            message: "Chat job already cancelled".to_string(),
+        })),
+        CancelOutcome::Finished => Err(ApiError::conflict("Chat job already finished")),
+        CancelOutcome::NotFound => Err(ApiError::not_found("Chat job not found")),
+    }
 }
 
 pub async fn decide_approval(

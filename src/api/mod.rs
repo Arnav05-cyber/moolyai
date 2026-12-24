@@ -66,6 +66,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chat/stream", post(routes::chat_stream))
         .route("/api/chat/jobs", post(routes::start_chat_job))
         .route("/api/chat/jobs/{id}", get(routes::get_chat_job))
+        .route(
+            "/api/chat/jobs/{id}/events",
+            get(routes::stream_chat_job_events),
+        )
+        .route(
+            "/api/chat/jobs/{id}/cancel",
+            post(routes::cancel_chat_job),
+        )
         .route("/api/approvals/{id}", post(routes::decide_approval))
         .route("/api/backups", get(routes::list_backups))
         .route("/api/backups/undo", post(routes::undo_last_action))

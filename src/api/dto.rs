@@ -105,6 +105,44 @@ pub struct ChatJobResponseDto {
     pub pending_approval: Option<PendingApprovalDto>,
     pub response: Option<ChatResponseDto>,
     pub error: Option<String>,
+    pub partial_answer: Option<String>,
+}
+
+/// SSE envelope for `GET /api/chat/jobs/{id}/events`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatJobEventEnvelope {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub event: ChatJobEventDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatJobEventDto {
+    Snapshot {
+        status: &'static str,
+        pending_approval: Option<PendingApprovalDto>,
+        partial_answer: String,
+        response: Option<ChatResponseDto>,
+        error: Option<String>,
+    },
+    Delta {
+        text: String,
+    },
+    Reset,
+    Approval {
+        pending_approval: PendingApprovalDto,
+    },
+    Running,
+    Done {
+        response: ChatResponseDto,
+    },
+    Error {
+        error: String,
+    },
+    Cancelled {
+        partial_answer: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
