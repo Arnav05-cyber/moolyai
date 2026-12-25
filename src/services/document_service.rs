@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +16,9 @@ use crate::config::AppConfig;
 use crate::extractors::{extract_from_bytes, ContentBlock, DocumentSection, SupportedFormat};
 use crate::models::chunk::Chunk;
 use crate::models::document::Document;
+use crate::models::ingestion_job::{
+    INGEST_STAGE_EMBEDDING, INGEST_STAGE_EXTRACTING, INGEST_STAGE_STORING,
+};
 use crate::processing::chunker::chunk_document;
 use crate::processing::embedder::{embed_texts_cached, Embedder, EmbedderSettings};
 use crate::processing::normalizer::normalize_document;
@@ -45,6 +49,51 @@ pub enum IngestOutcome {
     Updated,
     Moved,
     Skipped,
+}
+
+impl IngestOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IngestOutcome::Ingested => "ingested",
+            IngestOutcome::Updated => "updated",
+            IngestOutcome::Moved => "moved",
+            IngestOutcome::Skipped => "skipped",
+        }
+    }
+}
+
+/// Coarse progress checkpoints emitted by the ingestion pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestPhase {
+    Extracting,
+    Embedding,
+    Storing,
+}
+
+impl IngestPhase {
+    pub fn stage(self) -> &'static str {
+        match self {
+            IngestPhase::Extracting => INGEST_STAGE_EXTRACTING,
+            IngestPhase::Embedding => INGEST_STAGE_EMBEDDING,
+            IngestPhase::Storing => INGEST_STAGE_STORING,
+        }
+    }
+
+    pub fn progress(self) -> i32 {
+        match self {
+            IngestPhase::Extracting => 10,
+            IngestPhase::Embedding => 50,
+            IngestPhase::Storing => 80,
+        }
+    }
+}
+
+/// Detailed result of a successful ingestion pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestReport {
+    pub outcome: IngestOutcome,
+    pub document_id: Option<Uuid>,
+    pub chunk_count: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -121,6 +170,23 @@ impl DocumentService {
     }
 
     pub async fn ingest_document(&self, path: &Path) -> Result<IngestOutcome> {
+        Ok(self
+            .ingest_document_with_progress(path, |_| async {})
+            .await?
+            .outcome)
+    }
+
+    /// Run the full ingestion pipeline, reporting coarse stage/progress
+    /// checkpoints via `progress` before each major phase.
+    pub async fn ingest_document_with_progress<F, Fut>(
+        &self,
+        path: &Path,
+        progress: F,
+    ) -> Result<IngestReport>
+    where
+        F: Fn(IngestPhase) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         let format = SupportedFormat::from_path(path)
             .ok_or_else(|| anyhow::anyhow!("Unsupported or ignored file: {:?}", path))?;
 
@@ -163,7 +229,11 @@ impl DocumentService {
                 && document.parser_version == Some(self.parser_version)
             {
                 debug!(file = %file_name, file_type = %file_type, "Document unchanged; skipping");
-                return Ok(IngestOutcome::Skipped);
+                return Ok(IngestReport {
+                    outcome: IngestOutcome::Skipped,
+                    document_id: Some(document.id),
+                    chunk_count: None,
+                });
             }
         }
 
@@ -190,7 +260,11 @@ impl DocumentService {
                         new_path = %file_path,
                         "Reused embeddings for moved/renamed document"
                     );
-                    return Ok(IngestOutcome::Moved);
+                    return Ok(IngestReport {
+                        outcome: IngestOutcome::Moved,
+                        document_id: Some(candidate.id),
+                        chunk_count: None,
+                    });
                 }
             }
         }
@@ -201,6 +275,7 @@ impl DocumentService {
             action = if existing_at_path.is_some() { "update" } else { "insert" },
             "Processing document"
         );
+        progress(IngestPhase::Extracting).await;
 
         // Record `processing` status immediately so the Library UI shows live progress.
         let _ = document_repository::mark_document_processing(
@@ -297,6 +372,7 @@ impl DocumentService {
         }
 
         // 5. Generate embeddings with persistent PostgreSQL cache reuse + retry/backoff.
+        progress(IngestPhase::Embedding).await;
         let texts: Vec<String> = processed_chunks.iter().map(|c| c.content.clone()).collect();
         let hashed_embeddings = match embed_texts_cached(
             &self.pool,
@@ -328,6 +404,7 @@ impl DocumentService {
         }
 
         // 6. Transactionally upsert document metadata and replace chunks.
+        progress(IngestPhase::Storing).await;
         let mut tx = self.pool.begin().await?;
         let existing_tx = document_repository::get_document_by_path_tx(&mut tx, &file_path).await?;
         let was_update = existing_tx.is_some();
@@ -400,10 +477,14 @@ impl DocumentService {
             "Ingestion completed"
         );
 
-        Ok(if was_update {
-            IngestOutcome::Updated
-        } else {
-            IngestOutcome::Ingested
+        Ok(IngestReport {
+            outcome: if was_update {
+                IngestOutcome::Updated
+            } else {
+                IngestOutcome::Ingested
+            },
+            document_id: Some(document_id),
+            chunk_count: Some(chunk_count as i32),
         })
     }
 
@@ -647,6 +728,23 @@ pub fn normalize_path_str(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ingest_phases_have_monotonic_progress_and_job_stages() {
+        let phases = [
+            IngestPhase::Extracting,
+            IngestPhase::Embedding,
+            IngestPhase::Storing,
+        ];
+        assert_eq!(phases.map(IngestPhase::stage), ["extracting", "embedding", "storing"]);
+        let progress = phases.map(IngestPhase::progress);
+        assert!(progress.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(progress.iter().all(|p| (0..=100).contains(p)));
+        assert_eq!(IngestOutcome::Ingested.as_str(), "ingested");
+        assert_eq!(IngestOutcome::Updated.as_str(), "updated");
+        assert_eq!(IngestOutcome::Moved.as_str(), "moved");
+        assert_eq!(IngestOutcome::Skipped.as_str(), "skipped");
+    }
 
     #[test]
     fn normalizes_windows_extended_paths_consistently() {

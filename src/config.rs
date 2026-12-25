@@ -34,6 +34,12 @@ pub struct AppConfig {
     pub shell_timeout: Duration,
     pub max_file_size_bytes: u64,
     pub extraction_timeout: Duration,
+    pub ingest_workers: usize,
+    pub ingest_job_lease_secs: u64,
+    pub ingest_job_retry_base_secs: u64,
+    pub ingest_job_max_attempts: i32,
+    pub ingest_poll_interval: Duration,
+    pub ingest_recovery_interval: Duration,
     pub api_host: String,
     pub api_port: u16,
 }
@@ -58,6 +64,10 @@ impl AppConfig {
                 chunk_overlap, chunk_size
             ));
         }
+
+        let db_max_connections = parse_env("DB_MAX_CONNECTIONS", 10u32)?.max(1);
+        let requested_ingest_workers = parse_env("INGEST_WORKERS", 2usize)?;
+        let ingest_workers = effective_ingest_workers(requested_ingest_workers, db_max_connections);
 
         let max_cosine_distance = match env::var("MAX_COSINE_DISTANCE") {
             Ok(v) if v.trim().is_empty() || v.eq_ignore_ascii_case("none") => None,
@@ -109,7 +119,7 @@ impl AppConfig {
                 "CACHE_CLEANUP_INTERVAL_SECS",
                 300u64,
             )?),
-            db_max_connections: parse_env("DB_MAX_CONNECTIONS", 10u32)?.max(1),
+            db_max_connections,
             db_acquire_timeout: Duration::from_secs(parse_env("DB_ACQUIRE_TIMEOUT_SECS", 10u64)?),
             backup_max_operations: parse_env("BACKUP_MAX_OPERATIONS", 50usize)?.max(1),
             shell_timeout: Duration::from_secs(parse_env("SHELL_TIMEOUT_SECS", 60u64)?.max(1)),
@@ -118,6 +128,17 @@ impl AppConfig {
                 .saturating_mul(1024 * 1024),
             extraction_timeout: Duration::from_secs(
                 parse_env("EXTRACTION_TIMEOUT_SECS", 120u64)?.max(1),
+            ),
+            ingest_workers,
+            ingest_job_lease_secs: parse_env("INGEST_JOB_LEASE_SECS", 120u64)?.clamp(1, 86_400),
+            ingest_job_retry_base_secs: parse_env("INGEST_JOB_RETRY_BASE_SECS", 5u64)?
+                .clamp(1, 3_600),
+            ingest_job_max_attempts: parse_env("INGEST_JOB_MAX_ATTEMPTS", 3i32)?.clamp(1, 20),
+            ingest_poll_interval: Duration::from_millis(
+                parse_env("INGEST_POLL_INTERVAL_MS", 500u64)?.clamp(50, 60_000),
+            ),
+            ingest_recovery_interval: Duration::from_secs(
+                parse_env("INGEST_RECOVERY_INTERVAL_SECS", 30u64)?.clamp(5, 3_600),
             ),
             api_host: env::var("API_HOST").unwrap_or_else(|_| "127.0.0.1".to_string()),
             api_port: parse_env("API_PORT", 3001u16)?,
@@ -135,5 +156,31 @@ where
             .parse::<T>()
             .map_err(|e| format!("Invalid {}='{}': {}", key, val, e)),
         _ => Ok(default),
+    }
+}
+
+/// Bound queue workers so each active job (storing transaction + heartbeat /
+/// progress queries) cannot starve watcher, scan, and API database work.
+/// `INGEST_WORKERS=0` still explicitly disables queue workers.
+fn effective_ingest_workers(requested: usize, db_max_connections: u32) -> usize {
+    if requested == 0 {
+        return 0;
+    }
+    let pool_budget = ((db_max_connections as usize) / 4).max(1);
+    requested.clamp(1, 16).min(pool_budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_ingest_workers;
+
+    #[test]
+    fn ingest_workers_are_bounded_by_pool_and_maximum() {
+        assert_eq!(effective_ingest_workers(0, 10), 0);
+        assert_eq!(effective_ingest_workers(2, 10), 2);
+        assert_eq!(effective_ingest_workers(16, 10), 2);
+        assert_eq!(effective_ingest_workers(4, 20), 4);
+        assert_eq!(effective_ingest_workers(1, 1), 1);
+        assert_eq!(effective_ingest_workers(8, 3), 1);
     }
 }

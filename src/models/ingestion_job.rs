@@ -20,6 +20,7 @@ pub struct IngestionJob {
     pub id: Uuid,
     pub idempotency_key: Option<String>,
     pub file_path: String,
+    pub source_path: Option<String>,
     pub file_name: String,
     pub file_type: Option<String>,
     pub status: String,

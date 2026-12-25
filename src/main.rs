@@ -36,6 +36,7 @@ use processing::embedder::Embedder;
 use runtime::{scan_and_reconcile, RuntimeSettings, RuntimeState};
 use services::chat_service::{ChatService, ConversationHistory};
 use services::document_service::{DocumentService, PathLocks};
+use services::ingestion_queue::{IngestionQueue, IngestionQueueConfig};
 use services::rag_service::RagService;
 
 fn init_tracing() {
@@ -248,6 +249,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             info!(dir = ?active_dir, "auto_index is disabled; skipping automatic startup indexing");
         }
 
+        // Durable background ingestion queue workers (PDF/DOCX/HTML/etc.).
+        let ingestion_queue = IngestionQueue::new(
+            pool.clone(),
+            Arc::new(document_service.clone()),
+            IngestionQueueConfig::from_app_config(&config),
+        );
+        let ingestion_worker_handles = ingestion_queue.start();
+
         let app_state = AppState {
             pool,
             gemini_provider: provider,
@@ -273,6 +282,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 info!("Shutting down Folio RAG API server gracefully");
             })
             .await?;
+
+        // Stop queue workers; in-flight jobs are cancelled and released back
+        // to `queued` without consuming an attempt.
+        ingestion_queue.shutdown();
+        for mut handle in ingestion_worker_handles {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
+        }
 
         return Ok(());
     }

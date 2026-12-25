@@ -6,7 +6,7 @@ use crate::models::ingestion_job::{
     INGEST_STAGE_QUEUED,
 };
 
-const JOB_COLUMNS: &str = "id, idempotency_key, file_path, file_name, file_type, status, stage, progress, attempts, max_attempts, outcome, document_id, chunk_count, error, queued_at, started_at, finished_at, updated_at, next_attempt_at, locked_by, locked_at, lease_expires_at";
+const JOB_COLUMNS: &str = "id, idempotency_key, file_path, source_path, file_name, file_type, status, stage, progress, attempts, max_attempts, outcome, document_id, chunk_count, error, queued_at, started_at, finished_at, updated_at, next_attempt_at, locked_by, locked_at, lease_expires_at";
 
 /// Lease duration is clamped to a sane range [1s, 24h].
 fn clamp_lease_secs(lease_secs: u64) -> f64 {
@@ -17,6 +17,9 @@ pub struct NewIngestionJob<'a> {
     pub id: Uuid,
     pub idempotency_key: Option<&'a str>,
     pub file_path: &'a str,
+    /// Original-cased path used to read the file from disk; falls back to
+    /// `file_path` when absent.
+    pub source_path: Option<&'a str>,
     pub file_name: &'a str,
     pub file_type: Option<&'a str>,
     pub max_attempts: i32,
@@ -119,8 +122,8 @@ pub async fn enqueue_job(
 
         let sql = format!(
             "INSERT INTO ingestion_jobs
-                (id, idempotency_key, file_path, file_name, file_type, max_attempts, status, stage, progress, next_attempt_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'queued', 'queued', 0, NOW())
+                (id, idempotency_key, file_path, source_path, file_name, file_type, max_attempts, status, stage, progress, next_attempt_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', 'queued', 0, NOW())
              ON CONFLICT DO NOTHING
              RETURNING {}",
             JOB_COLUMNS
@@ -129,6 +132,7 @@ pub async fn enqueue_job(
             .bind(new.id)
             .bind(key)
             .bind(new.file_path)
+            .bind(new.source_path)
             .bind(new.file_name)
             .bind(new.file_type)
             .bind(new.max_attempts.clamp(1, 20))
@@ -376,6 +380,37 @@ pub async fn fail_job_attempt(
         .await
 }
 
+/// Release a claimed job back to the queue without consuming an attempt, e.g.
+/// when the server shuts down while ingestion is in flight. Fenced by the
+/// exact claim token so a stale worker cannot release another attempt.
+pub async fn release_job(
+    pool: &PgPool,
+    id: &Uuid,
+    claim_token: &str,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE ingestion_jobs
+         SET status = 'queued',
+             stage = 'queued',
+             progress = 0,
+             attempts = GREATEST(attempts - 1, 0),
+             next_attempt_at = NOW(),
+             error = $3,
+             updated_at = NOW(),
+             locked_by = NULL,
+             locked_at = NULL,
+             lease_expires_at = NULL
+         WHERE id = $1 AND status = 'running' AND locked_by = $2",
+    )
+    .bind(id)
+    .bind(claim_token)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Requeue or fail jobs whose worker lease expired (e.g. process crash).
 /// Returns `(requeued, failed)` counts.
 pub async fn recover_stale_jobs(pool: &PgPool) -> Result<(u64, u64), sqlx::Error> {
@@ -448,10 +483,13 @@ mod tests {
             .await
             .expect("acquire test advisory lock");
         // Isolate from stale rows left behind by an interrupted earlier test.
-        sqlx::query("DELETE FROM ingestion_jobs WHERE file_path LIKE '/test/%'")
-            .execute(&pool)
-            .await
-            .expect("clean prior test jobs");
+        sqlx::query(
+            "DELETE FROM ingestion_jobs
+             WHERE file_path LIKE '/test/%' OR file_path LIKE '%/folio-queue-test-%'",
+        )
+        .execute(&pool)
+        .await
+        .expect("clean prior test jobs");
         Some((pool, lock))
     }
 
@@ -492,12 +530,14 @@ mod tests {
             id: first_id,
             idempotency_key: Some(&key),
             file_path: &path,
+            source_path: Some("C:/Test/Ingest.PDF"),
             file_name: "ingest.pdf",
             file_type: Some("pdf"),
             max_attempts: 3,
         };
         let (first, created) = enqueue_job(&pool, &new).await.expect("enqueue");
         assert!(created);
+        assert_eq!(first.source_path.as_deref(), Some("C:/Test/Ingest.PDF"));
         assert_eq!(first.status, "queued");
         assert_eq!(first.stage, "queued");
         assert_eq!(first.progress, 0);
@@ -524,6 +564,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 idempotency_key: Some(&other_key),
                 file_path: &path,
+                source_path: None,
                 file_name: "ingest.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -542,6 +583,7 @@ mod tests {
                 id: other_id,
                 idempotency_key: None,
                 file_path: &path,
+                source_path: None,
                 file_name: "ingest.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -569,6 +611,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 idempotency_key: Some(&other_key),
                 file_path: &path,
+                source_path: None,
                 file_name: "ingest.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -587,6 +630,7 @@ mod tests {
                 id: third_id,
                 idempotency_key: None,
                 file_path: &path,
+                source_path: None,
                 file_name: "ingest.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -616,6 +660,7 @@ mod tests {
             id: id1,
             idempotency_key: Some(&key1),
             file_path: &path,
+            source_path: None,
             file_name: "race.pdf",
             file_type: Some("pdf"),
             max_attempts: 3,
@@ -624,6 +669,7 @@ mod tests {
             id: id2,
             idempotency_key: Some(&key2),
             file_path: &path,
+            source_path: None,
             file_name: "race.pdf",
             file_type: Some("pdf"),
             max_attempts: 3,
@@ -666,6 +712,7 @@ mod tests {
                 id,
                 idempotency_key: Some(&key),
                 file_path: &path,
+                source_path: None,
                 file_name: "flow.md",
                 file_type: Some("md"),
                 max_attempts: 2,
@@ -769,6 +816,7 @@ mod tests {
                 id,
                 idempotency_key: None,
                 file_path: &path,
+                source_path: None,
                 file_name: "retry.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -904,6 +952,7 @@ mod tests {
                     id,
                     idempotency_key: None,
                     file_path: path,
+                    source_path: None,
                     file_name: "stale.pdf",
                     file_type: Some("pdf"),
                     max_attempts,
@@ -977,5 +1026,77 @@ mod tests {
             .expect("new token complete"));
 
         cleanup(&pool, &[id_a, id_b]).await;
+    }
+
+    #[tokio::test]
+    async fn release_job_requeues_without_consuming_attempt_and_is_fenced() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let unique = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let path = format!("/test/release-{}.md", unique);
+        enqueue_job(
+            &pool,
+            &NewIngestionJob {
+                id,
+                idempotency_key: None,
+                file_path: &path,
+                source_path: Some("C:/Test/Release.MD"),
+                file_name: "Release.MD",
+                file_type: Some("markdown"),
+                max_attempts: 1,
+            },
+        )
+        .await
+        .expect("enqueue");
+        make_due_oldest(&pool, id).await;
+
+        let claimed = claim_next_job(&pool, "release-worker", 60)
+            .await
+            .expect("claim")
+            .expect("due job");
+        let token = claimed.locked_by.clone().expect("claim token");
+        assert_eq!(claimed.attempts, 1);
+        assert!(update_job_progress(&pool, &id, &token, "embedding", 50)
+            .await
+            .expect("progress"));
+
+        assert!(release_job(&pool, &id, &token, "Worker shut down before completion")
+            .await
+            .expect("release"));
+        let released = get_job(&pool, &id).await.expect("get").expect("row");
+        assert_eq!(released.status, "queued");
+        assert_eq!(released.stage, "queued");
+        assert_eq!(released.progress, 0);
+        assert_eq!(released.attempts, 0);
+        assert_eq!(
+            released.source_path.as_deref(),
+            Some("C:/Test/Release.MD")
+        );
+        assert!(released.locked_by.is_none());
+        assert!(released.finished_at.is_none());
+        assert_eq!(
+            released.error.as_deref(),
+            Some("Worker shut down before completion")
+        );
+
+        make_due_oldest(&pool, id).await;
+        let reclaimed = claim_next_job(&pool, "release-worker", 60)
+            .await
+            .expect("reclaim")
+            .expect("requeued job");
+        assert_eq!(reclaimed.id, id);
+        assert_eq!(reclaimed.attempts, 1);
+        let new_token = reclaimed.locked_by.clone().expect("new token");
+
+        // A stale token cannot release the new attempt.
+        assert!(!release_job(&pool, &id, &token, "late release")
+            .await
+            .expect("fenced release"));
+        assert!(release_job(&pool, &id, &new_token, "valid release")
+            .await
+            .expect("new release"));
+        cleanup(&pool, &[id]).await;
     }
 }
