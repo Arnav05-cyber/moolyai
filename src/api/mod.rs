@@ -2,6 +2,7 @@ pub mod dto;
 pub mod errors;
 pub mod jobs;
 pub mod routes;
+pub mod routes_ingest;
 
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use tower_http::trace::TraceLayer;
 use crate::runtime::RuntimeState;
 use crate::services::chat_service::ChatService;
 use crate::services::document_service::DocumentService;
+use crate::services::ingestion_queue::IngestionQueue;
 use crate::services::rag_service::RagService;
 use jobs::JobStore;
 
@@ -24,6 +26,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub gemini_provider: Gemini,
     pub document_service: DocumentService,
+    pub ingestion_queue: IngestionQueue,
     pub rag_service: RagService,
     pub chat_service: ChatService,
     pub runtime: RuntimeState,
@@ -87,6 +90,9 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::get_document).delete(routes::delete_document),
         )
         .route("/api/documents/{id}/retry", post(routes::retry_document))
+        .route("/api/ingest", post(routes_ingest::enqueue_ingest))
+        .route("/api/ingest/jobs", get(routes_ingest::list_ingest_jobs))
+        .route("/api/ingest/jobs/{id}", get(routes_ingest::get_ingest_job))
         .route(
             "/api/settings",
             get(routes::get_settings).patch(routes::update_settings),

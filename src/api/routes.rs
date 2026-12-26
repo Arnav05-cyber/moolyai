@@ -785,12 +785,16 @@ pub async fn upload_documents(
             .await
             .map_err(|e| ApiError::internal(format!("Failed saving '{}': {}", safe_name, e)))?;
 
-        let doc_service = state.document_service.clone();
-        tokio::spawn(async move {
-            if let Err(e) = doc_service.ingest_document(&dest).await {
-                warn!(path = ?dest, error = %e, "Uploaded document failed ingestion");
-            }
-        });
+        if let Err(e) = state.ingestion_queue.enqueue(&dest, None, None).await {
+            warn!(path = ?dest, error = %e, "Failed to enqueue uploaded document");
+            return Err(super::routes_ingest::map_enqueue_error_with_context(
+                &format!(
+                    "Saved '{}' to the workspace but failed to queue it for indexing",
+                    safe_name
+                ),
+                e,
+            ));
+        }
 
         uploaded.push(safe_name);
     }
@@ -819,19 +823,20 @@ pub async fn retry_document(
         )));
     }
 
-    let doc_service = state.document_service.clone();
     let file_name = doc.file_name.clone();
-    tokio::spawn(async move {
-        if let Err(e) = doc_service.ingest_document(&path).await {
-            warn!(path = ?path, error = %e, "Retry ingestion failed");
-        }
-    });
+    if let Err(e) = state.ingestion_queue.enqueue(&path, None, None).await {
+        warn!(path = ?path, error = %e, "Failed to enqueue retry ingestion");
+        return Err(super::routes_ingest::map_enqueue_error_with_context(
+            &format!("Failed to queue re-indexing for '{}'", file_name),
+            e,
+        ));
+    }
 
     Ok((
         StatusCode::ACCEPTED,
         Json(ActionAckDto {
             status: "processing",
-            message: format!("Re-indexing started for '{}'", file_name),
+            message: format!("Re-indexing queued for '{}'", file_name),
         }),
     ))
 }
@@ -1061,6 +1066,17 @@ pub async fn change_watched_folder(
 
     // Pause automatic indexing until the user explicitly confirms!
     state.runtime.set_auto_index(false);
+    // Cancel in-flight ingestion and fail queued/running jobs from the old
+    // workspace before stale documents are purged below.
+    match state.ingestion_queue.switch_workspace(&new_dir).await {
+        Ok(cancelled) if cancelled > 0 => {
+            warn!(cancelled, dir = ?new_dir, "Failed ingestion jobs queued for previous workspace");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "Failed to clean up ingestion jobs while switching workspace");
+        }
+    }
     state
         .runtime
         .start_or_switch_watcher(&new_dir, state.document_service.clone())
@@ -1190,28 +1206,62 @@ pub async fn apply_index_consent(
             }
             let guard = WorkspaceGuard::new(&watched_folder)?;
             let mut resolved_targets = Vec::with_capacity(req.paths.len());
+            let mut seen = std::collections::HashSet::with_capacity(req.paths.len());
             for p in &req.paths {
                 let r = guard
                     .resolve_safe(p, false)
                     .map_err(|e| ApiError::bad_request(e.to_string()))?;
-                if r.is_file() && SupportedFormat::is_supported_path(&r) {
+                if !r.is_file() {
+                    return Err(ApiError::bad_request(format!(
+                        "Selected path is not an existing regular file: {}",
+                        p
+                    )));
+                }
+                if !SupportedFormat::is_supported_path(&r) {
+                    return Err(ApiError::bad_request(format!(
+                        "Selected path is not a supported document type for indexing: {}",
+                        p
+                    )));
+                }
+                if seen.insert(normalize_path_str(&r)) {
                     resolved_targets.push(r);
                 }
             }
-            let count = resolved_targets.len();
-            let doc_service = state.document_service.clone();
-            tokio::spawn(async move {
-                for target in resolved_targets {
-                    if let Err(e) = doc_service.ingest_document(&target).await {
-                        warn!(path = ?target, error = %e, "Selected file failed indexing");
+            if resolved_targets.is_empty() {
+                return Err(ApiError::bad_request(
+                    "Provide at least one supported file to index",
+                ));
+            }
+            let total = resolved_targets.len();
+            let mut queued = 0usize;
+            let mut failed = 0usize;
+            let mut first_error: Option<anyhow::Error> = None;
+            for target in &resolved_targets {
+                match state.ingestion_queue.enqueue(target, None, None).await {
+                    Ok(_) => queued += 1,
+                    Err(e) => {
+                        warn!(path = ?target, error = %e, "Failed to enqueue selected file");
+                        failed += 1;
+                        if first_error.is_none() {
+                            first_error = Some(e);
+                        }
                     }
                 }
-            });
+            }
+            if let Some(e) = first_error {
+                return Err(super::routes_ingest::map_enqueue_error_with_context(
+                    &format!(
+                        "Queued {} of {} selected file(s); {} failed to queue",
+                        queued, total, failed
+                    ),
+                    e,
+                ));
+            }
             Ok((
                 StatusCode::ACCEPTED,
                 Json(ActionAckDto {
                     status: "indexing",
-                    message: format!("Queued {} selected file(s) for indexing.", count),
+                    message: format!("Queued {} selected file(s) for indexing.", total),
                 }),
             ))
         }
@@ -1438,13 +1488,16 @@ pub async fn save_workspace_content(
     };
 
     if should_reindex {
-        let doc_service = state.document_service.clone();
-        let target = resolved.clone();
-        tokio::spawn(async move {
-            if let Err(e) = doc_service.ingest_document(&target).await {
-                warn!(path = ?target, error = %e, "Failed re-indexing after panel save");
-            }
-        });
+        if let Err(e) = state.ingestion_queue.enqueue(&resolved, None, None).await {
+            warn!(path = ?resolved, error = %e, "Failed to enqueue re-indexing after panel save");
+            return Err(super::routes_ingest::map_enqueue_error_with_context(
+                &format!(
+                    "Saved '{}' (backup op: {}) but failed to queue re-indexing",
+                    rel, op_id
+                ),
+                e,
+            ));
+        }
     }
 
     Ok(Json(ActionAckDto {

@@ -1,26 +1,35 @@
+use std::fmt;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use sqlx::PgPool;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::actions::guard::{is_within_root, strip_windows_prefix, BACKUP_DIR_NAME};
 use crate::config::AppConfig;
 use crate::extractors::SupportedFormat;
-use crate::models::ingestion_job::{IngestionJob, INGEST_JOB_FAILED, INGEST_JOB_QUEUED};
-use crate::repository::ingestion_job_repository::{self, NewIngestionJob};
+use crate::models::ingestion_job::{
+    IngestionJob, INGEST_JOB_FAILED, INGEST_JOB_QUEUED, INGEST_JOB_SUCCEEDED,
+};
+use crate::repository::ingestion_job_repository::{self, EnqueueJobError, NewIngestionJob};
 use crate::services::document_service::{
     normalize_path_str, DocumentService, IngestPhase, IngestReport,
 };
 
 const SHUTDOWN_RELEASE_REASON: &str = "Worker shut down before completion";
 const DB_PERSIST_MAX_TRIES: usize = 3;
+
+/// Maximum accepted idempotency-key length in bytes. Keys are stored in
+/// TEXT unique/primary-key indexes, so unbounded keys can exceed PostgreSQL's
+/// B-tree entry size and surface as server errors instead of validation errors.
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -79,6 +88,60 @@ impl IngestionQueueConfig {
     }
 }
 
+/// Typed enqueue failures so HTTP callers can map validation, sandbox,
+/// workspace-race, and idempotency conflicts to the right status codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueFailure {
+    UnsupportedFormat(String),
+    SourceNotFound(String),
+    SourceNotRegularFile(String),
+    SourceOutsideWorkspace(String),
+    BackupPathBlocked(String),
+    WorkspaceChanged,
+    InvalidIdempotencyKey,
+    IdempotencyKeyConflict,
+}
+
+impl fmt::Display for EnqueueFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EnqueueFailure::UnsupportedFormat(path) => {
+                write!(f, "Unsupported or ignored file: {}", path)
+            }
+            EnqueueFailure::SourceNotFound(path) => {
+                write!(f, "Ingestion source does not exist: {}", path)
+            }
+            EnqueueFailure::SourceNotRegularFile(path) => {
+                write!(f, "Ingestion source is not a regular file: {}", path)
+            }
+            EnqueueFailure::SourceOutsideWorkspace(path) => {
+                write!(f, "Ingestion source resolves outside the active workspace: {}", path)
+            }
+            EnqueueFailure::BackupPathBlocked(path) => {
+                write!(f, "Access to '{}' is prohibited: {}", BACKUP_DIR_NAME, path)
+            }
+            EnqueueFailure::WorkspaceChanged => {
+                write!(f, "Workspace changed while enqueueing; retry in the new workspace")
+            }
+            EnqueueFailure::InvalidIdempotencyKey => {
+                write!(
+                    f,
+                    "idempotency_key must be at most {} bytes",
+                    MAX_IDEMPOTENCY_KEY_BYTES
+                )
+            }
+            EnqueueFailure::IdempotencyKeyConflict => {
+                write!(
+                    f,
+                    "Idempotency key is already bound to a different file or workspace; use a new key"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for EnqueueFailure {}
+
 struct JobProgressReporter {
     pool: PgPool,
     job_id: Uuid,
@@ -125,6 +188,11 @@ impl IngestProgress for JobProgressReporter {
     }
 }
 
+enum IngestInterrupt {
+    Shutdown,
+    WorkspaceChanged,
+}
+
 /// Durable background ingestion queue backed by PostgreSQL.
 #[derive(Clone)]
 pub struct IngestionQueue {
@@ -132,6 +200,9 @@ pub struct IngestionQueue {
     runner: Arc<dyn IngestRunner>,
     config: IngestionQueueConfig,
     shutdown_tx: Arc<watch::Sender<bool>>,
+    /// Canonical active workspace root. Workers only claim jobs belonging to
+    /// this root, and workspace changes cancel in-flight ingestion.
+    workspace_tx: Arc<watch::Sender<PathBuf>>,
 }
 
 impl IngestionQueue {
@@ -139,18 +210,19 @@ impl IngestionQueue {
         pool: PgPool,
         runner: Arc<dyn IngestRunner>,
         config: IngestionQueueConfig,
+        workspace_root: PathBuf,
     ) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
+        let canonical_root =
+            std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
+        let (workspace_tx, _) = watch::channel(canonical_root);
         Self {
             pool,
             runner,
             config,
             shutdown_tx: Arc::new(shutdown_tx),
+            workspace_tx: Arc::new(workspace_tx),
         }
-    }
-
-    pub fn config(&self) -> &IngestionQueueConfig {
-        &self.config
     }
 
     /// Ask worker and recovery loops to stop. In-flight jobs are cancelled and
@@ -163,56 +235,183 @@ impl IngestionQueue {
         *self.shutdown_tx.borrow()
     }
 
-    /// Enqueue a supported document path. The path is canonicalized so relative
-    /// components/symlinks map to one job identity, while the original-cased
-    /// canonical path is stored separately for reading on case-sensitive
-    /// filesystems. Returns `(job, created)`; idempotency keys and active-path
-    /// deduplication are handled by the repository.
+    fn current_workspace(&self) -> PathBuf {
+        self.workspace_tx.borrow().clone()
+    }
+
+    fn current_workspace_norm(&self) -> String {
+        normalize_path_str(&self.current_workspace())
+    }
+
+    /// Switch the active workspace: bump the workspace watch (cancelling
+    /// in-flight workers) and fail queued/running jobs from the old workspace.
+    /// Returns the number of foreign jobs failed by the database cleanup.
+    pub async fn switch_workspace(&self, new_root: &Path) -> Result<u64> {
+        let canonical = std::fs::canonicalize(new_root).with_context(|| {
+            format!("Failed to canonicalize new workspace root {:?}", new_root)
+        })?;
+        let new_norm = normalize_path_str(&canonical);
+        if new_norm == self.current_workspace_norm() {
+            // Same workspace: keep current jobs/in-flight work intact.
+            return Ok(0);
+        }
+        self.workspace_tx.send_replace(canonical);
+        let failed = ingestion_job_repository::fail_jobs_outside_workspace(&self.pool, &new_norm)
+            .await
+            .context("fail ingestion jobs outside the new workspace")?;
+        if failed > 0 {
+            warn!(
+                failed,
+                workspace_root = %new_norm,
+                "Failed queued/running ingestion jobs from a previous workspace"
+            );
+        }
+        Ok(failed)
+    }
+
+    /// Fail queued/running jobs whose workspace root differs from the active
+    /// workspace (e.g. jobs persisted before startup in a different folder).
+    pub async fn purge_foreign_jobs(&self) -> Result<u64> {
+        let workspace_norm = self.current_workspace_norm();
+        let failed = ingestion_job_repository::fail_jobs_outside_workspace(&self.pool, &workspace_norm)
+            .await
+            .context("fail ingestion jobs outside active workspace")?;
+        if failed > 0 {
+            warn!(
+                failed,
+                workspace_root = %workspace_norm,
+                "Failed ingestion jobs belonging to a different workspace"
+            );
+        }
+        Ok(failed)
+    }
+
+    /// Enqueue a supported document path inside the active workspace. The
+    /// path is canonicalized and checked for containment before touching the
+    /// database, so workspace escapes/symlink swaps between validation and
+    /// enqueue are rejected. Returns `(job, created)`; idempotency keys are
+    /// bound to the requested path and workspace, and active work for the same
+    /// path/workspace is either reused (queued) or marked for a rerun (running).
     pub async fn enqueue(
         &self,
         path: &Path,
         idempotency_key: Option<&str>,
         max_attempts: Option<i32>,
     ) -> Result<(IngestionJob, bool)> {
-        let format = SupportedFormat::from_path(path)
-            .ok_or_else(|| anyhow::anyhow!("Unsupported or ignored file: {:?}", path))?;
-        let canonical = tokio::fs::canonicalize(path)
-            .await
-            .with_context(|| format!("Ingestion source path does not exist: {:?}", path))?;
+        let key = idempotency_key.map(str::trim).filter(|k| !k.is_empty());
+        if let Some(key) = key {
+            if key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+                return Err(anyhow::Error::new(EnqueueFailure::InvalidIdempotencyKey));
+            }
+        }
+
+        if path_has_backup_component(path) {
+            return Err(anyhow::Error::new(EnqueueFailure::BackupPathBlocked(
+                format!("{:?}", path),
+            )));
+        }
+
+        SupportedFormat::from_path(path).ok_or_else(|| {
+            anyhow::Error::new(EnqueueFailure::UnsupportedFormat(format!("{:?}", path)))
+        })?;
+
+        let workspace_root = self.current_workspace();
+        let canonical = tokio::fs::canonicalize(path).await.map_err(|_| {
+            anyhow::Error::new(EnqueueFailure::SourceNotFound(format!("{:?}", path)))
+        })?;
         let metadata = tokio::fs::metadata(&canonical)
             .await
             .with_context(|| format!("Failed to inspect ingestion source: {:?}", path))?;
         if !metadata.is_file() {
-            bail!("Ingestion source is not a regular file: {:?}", path);
+            return Err(anyhow::Error::new(EnqueueFailure::SourceNotRegularFile(
+                format!("{:?}", path),
+            )));
         }
+        if !is_within_root(&canonical, &workspace_root) {
+            return Err(anyhow::Error::new(EnqueueFailure::SourceOutsideWorkspace(
+                format!("{:?}", path),
+            )));
+        }
+        if is_backup_path(&workspace_root, &canonical) {
+            return Err(anyhow::Error::new(EnqueueFailure::BackupPathBlocked(
+                format!("{:?}", path),
+            )));
+        }
+        let format = SupportedFormat::from_path(&canonical).ok_or_else(|| {
+            anyhow::Error::new(EnqueueFailure::UnsupportedFormat(format!("{:?}", path)))
+        })?;
 
+        let workspace_norm = normalize_path_str(&workspace_root);
         let source_path = display_path(&canonical);
         let normalized = normalize_path_str(&canonical);
         let file_name = canonical
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|name| !name.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Invalid file name: {:?}", path))?;
+            .ok_or_else(|| anyhow::anyhow!("Invalid file name: {:?}", path))?
+            .to_string();
         let attempts = max_attempts
             .unwrap_or(self.config.max_attempts)
             .clamp(1, 20);
 
         let new_job = NewIngestionJob {
             id: Uuid::new_v4(),
-            idempotency_key,
+            idempotency_key: key,
             file_path: &normalized,
             source_path: Some(&source_path),
-            file_name,
+            workspace_root: Some(&workspace_norm),
+            file_name: &file_name,
             file_type: Some(format.as_str()),
             max_attempts: attempts,
         };
-        let (job, created) = ingestion_job_repository::enqueue_job(&self.pool, &new_job).await?;
+        let result = ingestion_job_repository::enqueue_job(&self.pool, &new_job).await;
+        let (job, created) = match result {
+            Ok(value) => value,
+            Err(EnqueueJobError::IdempotencyKeyConflict {
+                key: conflict_key,
+                existing_file_path,
+                existing_workspace_root,
+            }) => {
+                warn!(
+                    key_bytes = conflict_key.len(),
+                    existing_file_path,
+                    existing_workspace_root = ?existing_workspace_root,
+                    requested_file_path = %normalized,
+                    "Rejected idempotency key reuse across files or workspaces"
+                );
+                return Err(anyhow::Error::new(EnqueueFailure::IdempotencyKeyConflict));
+            }
+            Err(EnqueueJobError::Database(err)) => {
+                return Err(
+                    anyhow::Error::new(err).context("enqueue ingestion job")
+                );
+            }
+        };
+
+        // Guard against a workspace switch racing the enqueue: do not leave a
+        // freshly queued job for the old workspace behind.
+        if self.current_workspace_norm() != workspace_norm
+            || job.workspace_root.as_deref() != Some(workspace_norm.as_str())
+            || job.file_path != normalized
+        {
+            if created {
+                let _ = ingestion_job_repository::fail_queued_job(
+                    &self.pool,
+                    &job.id,
+                    "Workspace changed during enqueue",
+                )
+                .await;
+            }
+            return Err(anyhow::Error::new(EnqueueFailure::WorkspaceChanged));
+        }
+
         if created {
             info!(job_id = %job.id, file = %normalized, "Enqueued ingestion job");
         } else {
             debug!(
                 job_id = %job.id,
                 status = %job.status,
+                rerun_requested = job.rerun_requested,
                 file = %normalized,
                 "Reused existing ingestion job"
             );
@@ -220,16 +419,28 @@ impl IngestionQueue {
         Ok((job, created))
     }
 
+    /// Fetch a job by id, scoped to the active workspace.
     pub async fn get_job(&self, id: &Uuid) -> Result<Option<IngestionJob>> {
-        Ok(ingestion_job_repository::get_job(&self.pool, id).await?)
+        let job = ingestion_job_repository::get_job(&self.pool, id).await?;
+        let workspace_norm = self.current_workspace_norm();
+        Ok(job.filter(|job| job.workspace_root.as_deref() == Some(workspace_norm.as_str())))
     }
 
+    /// List ingestion jobs in the active workspace, newest queued first,
+    /// optionally filtered by status.
     pub async fn list_jobs(
         &self,
         status: Option<&str>,
         limit: i64,
     ) -> Result<Vec<IngestionJob>> {
-        Ok(ingestion_job_repository::list_jobs(&self.pool, status, limit).await?)
+        let workspace_norm = self.current_workspace_norm();
+        Ok(ingestion_job_repository::list_jobs(
+            &self.pool,
+            status,
+            limit,
+            Some(&workspace_norm),
+        )
+        .await?)
     }
 
     /// Requeue or fail jobs whose worker lease expired.
@@ -313,6 +524,9 @@ impl IngestionQueue {
             if let Err(e) = self.recover_stale().await {
                 warn!(error = %format!("{e:#}"), "Initial stale ingestion job recovery failed");
             }
+            if let Err(e) = self.purge_foreign_jobs().await {
+                warn!(error = %format!("{e:#}"), "Initial foreign ingestion job cleanup failed");
+            }
         }
         loop {
             tokio::select! {
@@ -322,21 +536,29 @@ impl IngestionQueue {
                     if let Err(e) = self.recover_stale().await {
                         warn!(error = %format!("{e:#}"), "Stale ingestion job recovery failed");
                     }
+                    if let Err(e) = self.purge_foreign_jobs().await {
+                        warn!(error = %format!("{e:#}"), "Foreign ingestion job cleanup failed");
+                    }
                 }
             }
         }
         debug!("Ingestion job recovery loop stopped");
     }
 
-    /// Claim and process at most one due job. Returns whether a job was claimed.
+    /// Claim and process at most one due job for the active workspace. Returns
+    /// whether a job was claimed.
     pub async fn process_next_job(&self, worker_id: &str) -> Result<bool> {
         if self.is_shutting_down() {
             return Ok(false);
         }
-        let Some(job) = ingestion_job_repository::claim_next_job(
+        let mut workspace_rx = self.workspace_tx.subscribe();
+        let workspace = workspace_rx.borrow().clone();
+        let workspace_norm = normalize_path_str(&workspace);
+        let Some(job) = ingestion_job_repository::claim_next_job_in_workspace(
             &self.pool,
             worker_id,
             self.config.lease_secs,
+            Some(&workspace_norm),
         )
         .await
         .context("claim next ingestion job")?
@@ -348,10 +570,91 @@ impl IngestionQueue {
             .locked_by
             .clone()
             .context("claimed ingestion job is missing a claim token")?;
+
+        // The workspace can switch between the claim and processing. Fail the
+        // job terminally instead of reading a file from the old workspace.
+        if self.current_workspace_norm() != workspace_norm
+            || job.workspace_root.as_deref() != Some(workspace_norm.as_str())
+        {
+            info!(
+                job_id = %job.id,
+                file = %job.file_path,
+                "Failing ingestion job because the active workspace changed before it started"
+            );
+            retry_sqlx(|| {
+                ingestion_job_repository::fail_job(
+                    &self.pool,
+                    &job.id,
+                    &claim_token,
+                    "Workspace changed before job started",
+                )
+            })
+            .await
+            .map_err(|e| {
+                anyhow::Error::new(e).context("fail ingestion job after workspace change")
+            })?;
+            return Ok(true);
+        }
+
         let source_path = job
             .source_path
             .clone()
             .unwrap_or_else(|| job.file_path.clone());
+        // Re-resolve immediately before reading so a symlink swap after
+        // enqueue cannot redirect ingestion outside the active workspace.
+        let canonical_source = match tokio::fs::canonicalize(&source_path).await {
+            Ok(path) => path,
+            Err(e) => {
+                let reason = format!(
+                    "Ingestion source could not be resolved before reading: {}: {}",
+                    source_path, e
+                );
+                warn!(
+                    job_id = %job.id,
+                    file = %job.file_path,
+                    error = %e,
+                    "Failing ingestion job whose source cannot be resolved"
+                );
+                retry_sqlx(|| {
+                    ingestion_job_repository::fail_job(
+                        &self.pool,
+                        &job.id,
+                        &claim_token,
+                        &reason,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    anyhow::Error::new(err).context("fail ingestion job with missing source")
+                })?;
+                return Ok(true);
+            }
+        };
+        if !is_within_root(&canonical_source, &workspace)
+            || is_backup_path(&workspace, &canonical_source)
+        {
+            let reason = "Refusing ingestion: source resolves outside the active workspace";
+            warn!(
+                job_id = %job.id,
+                file = %job.file_path,
+                source = ?canonical_source,
+                "Refusing ingestion job whose source resolves outside the active workspace"
+            );
+            retry_sqlx(|| {
+                ingestion_job_repository::fail_job(
+                    &self.pool,
+                    &job.id,
+                    &claim_token,
+                    reason,
+                )
+            })
+            .await
+            .map_err(|err| {
+                anyhow::Error::new(err).context("fail ingestion job outside workspace")
+            })?;
+            return Ok(true);
+        }
+
         info!(
             job_id = %job.id,
             file = %job.file_path,
@@ -375,18 +678,24 @@ impl IngestionQueue {
             claim_token: claim_token.clone(),
         };
 
-        // Run ingestion while listening for shutdown cancellation. The
-        // heartbeat stays alive until the terminal/release state is persisted.
+        // Run ingestion while listening for shutdown or a workspace switch.
+        // The heartbeat stays alive until the terminal/release state is persisted.
         let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let runner_result: Option<Result<IngestReport>> = tokio::select! {
+        let runner_result: std::result::Result<
+            Result<IngestReport>,
+            IngestInterrupt,
+        > = tokio::select! {
             biased;
-            _ = wait_for_shutdown(&mut shutdown_rx) => None,
-            res = self.runner.ingest(Path::new(&source_path), &reporter) => Some(res),
+            _ = wait_for_shutdown(&mut shutdown_rx) => Err(IngestInterrupt::Shutdown),
+            _ = wait_for_workspace_change(&mut workspace_rx, &workspace) => {
+                Err(IngestInterrupt::WorkspaceChanged)
+            }
+            res = self.runner.ingest(&canonical_source, &reporter) => Ok(res),
         };
 
         let mut persist_error: Option<anyhow::Error> = None;
         match runner_result {
-            None => {
+            Err(IngestInterrupt::Shutdown) => {
                 info!(
                     job_id = %job.id,
                     file = %job.file_path,
@@ -423,7 +732,45 @@ impl IngestionQueue {
                     }
                 }
             }
-            Some(Ok(report)) => {
+            Err(IngestInterrupt::WorkspaceChanged) => {
+                info!(
+                    job_id = %job.id,
+                    file = %job.file_path,
+                    "Failing ingestion job because the active workspace changed while it was running"
+                );
+                match retry_sqlx(|| {
+                    ingestion_job_repository::fail_job(
+                        &self.pool,
+                        &job.id,
+                        &claim_token,
+                        "Workspace changed while ingestion was running",
+                    )
+                })
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        warn!(
+                            job_id = %job.id,
+                            file = %job.file_path,
+                            "Ingestion job lease was already lost after workspace change"
+                        );
+                    }
+                    Err(e) => {
+                        error!(
+                            job_id = %job.id,
+                            file = %job.file_path,
+                            error = %e,
+                            "Failed to fail ingestion job after workspace change"
+                        );
+                        persist_error = Some(
+                            anyhow::Error::new(e)
+                                .context("fail ingestion job after workspace change"),
+                        );
+                    }
+                }
+            }
+            Ok(Ok(report)) => {
                 let outcome = report.outcome.as_str();
                 let document_id = report.document_id;
                 let chunk_count = report.chunk_count;
@@ -439,7 +786,16 @@ impl IngestionQueue {
                 })
                 .await
                 {
-                    Ok(true) => {
+                    Ok(Some(updated)) if updated.status == INGEST_JOB_QUEUED => {
+                        info!(
+                            job_id = %job.id,
+                            file = %job.file_path,
+                            outcome = outcome,
+                            chunks = chunk_count,
+                            "Requeued ingestion job because a newer request arrived while it was running"
+                        );
+                    }
+                    Ok(Some(updated)) if updated.status == INGEST_JOB_SUCCEEDED => {
                         info!(
                             job_id = %job.id,
                             file = %job.file_path,
@@ -448,7 +804,15 @@ impl IngestionQueue {
                             "Ingestion job succeeded"
                         );
                     }
-                    Ok(false) => {
+                    Ok(Some(updated)) => {
+                        warn!(
+                            job_id = %job.id,
+                            file = %job.file_path,
+                            status = %updated.status,
+                            "Completed ingestion job with unexpected status"
+                        );
+                    }
+                    Ok(None) => {
                         warn!(
                             job_id = %job.id,
                             file = %job.file_path,
@@ -467,7 +831,7 @@ impl IngestionQueue {
                     }
                 }
             }
-            Some(Err(ingest_error)) => {
+            Ok(Err(ingest_error)) => {
                 let message = format!("{ingest_error:#}");
                 match retry_sqlx(|| {
                     ingestion_job_repository::fail_job_attempt(
@@ -481,15 +845,24 @@ impl IngestionQueue {
                 .await
                 {
                     Ok(Some(updated)) if updated.status == INGEST_JOB_QUEUED => {
-                        warn!(
-                            job_id = %job.id,
-                            file = %job.file_path,
-                            attempt = updated.attempts,
-                            max_attempts = updated.max_attempts,
-                            next_attempt_at = %updated.next_attempt_at,
-                            error = %message,
-                            "Ingestion job failed; retry scheduled"
-                        );
+                        if updated.attempts == 0 {
+                            info!(
+                                job_id = %job.id,
+                                file = %job.file_path,
+                                error = %message,
+                                "Requeued ingestion job with a fresh retry budget because a newer request arrived"
+                            );
+                        } else {
+                            warn!(
+                                job_id = %job.id,
+                                file = %job.file_path,
+                                attempt = updated.attempts,
+                                max_attempts = updated.max_attempts,
+                                next_attempt_at = %updated.next_attempt_at,
+                                error = %message,
+                                "Ingestion job failed; retry scheduled"
+                            );
+                        }
                     }
                     Ok(Some(updated)) if updated.status == INGEST_JOB_FAILED => {
                         error!(
@@ -535,6 +908,33 @@ impl IngestionQueue {
     }
 }
 
+fn path_has_backup_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name)
+                if name
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(BACKUP_DIR_NAME))
+        )
+    })
+}
+
+fn is_backup_path(root: &Path, canonical_target: &Path) -> bool {
+    let root = strip_windows_prefix(root);
+    let target = strip_windows_prefix(canonical_target);
+    let rel = target.strip_prefix(&root).unwrap_or(&target);
+    rel.components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name)
+                if name
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(BACKUP_DIR_NAME))
+        )
+    })
+}
+
 fn display_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
@@ -550,6 +950,18 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
             return;
         }
         if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn wait_for_workspace_change(rx: &mut watch::Receiver<PathBuf>, original: &Path) {
+    let original = normalize_path_str(original);
+    loop {
+        if normalize_path_str(&rx.borrow()) != original {
+            return;
+        }
+        if rx.changed().await.is_err() {
             return;
         }
     }
@@ -690,6 +1102,10 @@ mod tests {
 
     impl TestFile {
         async fn create(extension: &str) -> Self {
+            Self::create_in_workspace(extension).await
+        }
+
+        async fn create_in_workspace(extension: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("folio-queue-test-{}", Uuid::new_v4()));
             tokio::fs::create_dir_all(&dir)
                 .await
@@ -701,8 +1117,20 @@ mod tests {
             Self { dir, path }
         }
 
+        async fn create_sibling(&self, name: &str, contents: &[u8]) -> PathBuf {
+            let path = self.dir.join(name);
+            tokio::fs::write(&path, contents)
+                .await
+                .expect("write sibling file");
+            path
+        }
+
         fn path(&self) -> &Path {
             &self.path
+        }
+
+        fn root(&self) -> &Path {
+            &self.dir
         }
 
         async fn cleanup(self) {
@@ -715,6 +1143,14 @@ mod tests {
             outcome: crate::services::document_service::IngestOutcome::Ingested,
             document_id: None,
             chunk_count: None,
+        }
+    }
+
+    fn updated_report() -> IngestReport {
+        IngestReport {
+            outcome: crate::services::document_service::IngestOutcome::Updated,
+            document_id: Some(Uuid::new_v4()),
+            chunk_count: Some(4),
         }
     }
 
@@ -785,12 +1221,100 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://user:pass@127.0.0.1:1/unused")
             .expect("lazy pool");
-        let queue = IngestionQueue::new(pool, Arc::new(FakeRunner::ok(ingested_report())), base_config());
+        let queue = IngestionQueue::new(
+            pool,
+            Arc::new(FakeRunner::ok(ingested_report())),
+            base_config(),
+            std::env::temp_dir(),
+        );
         let error = queue
             .enqueue(Path::new("/tmp/not-supported.exe"), None, None)
             .await
             .expect_err("unsupported file should fail");
         assert!(error.to_string().contains("Unsupported"), "{error:#}");
+        assert!(matches!(
+            error.downcast_ref::<EnqueueFailure>(),
+            Some(EnqueueFailure::UnsupportedFormat(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn enqueue_rejects_outside_workspace_backup_and_idempotency_abuse() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let file_a = TestFile::create("md").await;
+        let file_b = TestFile::create("md").await;
+        let queue = IngestionQueue::new(
+            pool.clone(),
+            Arc::new(FakeRunner::ok(ingested_report())),
+            base_config(),
+            file_a.root().to_path_buf(),
+        );
+
+        // Source outside the active workspace.
+        let outside = queue
+            .enqueue(file_b.path(), None, None)
+            .await
+            .expect_err("outside workspace should fail");
+        assert!(matches!(
+            outside.downcast_ref::<EnqueueFailure>(),
+            Some(EnqueueFailure::SourceOutsideWorkspace(_))
+        ));
+
+        // Backup directory is blocked even inside the workspace.
+        let backup_dir = file_a.root().join(BACKUP_DIR_NAME);
+        tokio::fs::create_dir_all(&backup_dir)
+            .await
+            .expect("create backup dir");
+        let backup_file = backup_dir.join("secret.md");
+        tokio::fs::write(&backup_file, b"secret")
+            .await
+            .expect("write backup file");
+        let blocked = queue
+            .enqueue(&backup_file, None, None)
+            .await
+            .expect_err("backup path should be blocked");
+        assert!(
+            matches!(
+                blocked.downcast_ref::<EnqueueFailure>(),
+                Some(EnqueueFailure::BackupPathBlocked(_))
+            ),
+            "unexpected backup enqueue error: {blocked:#} / {blocked:?}"
+        );
+
+        // Overlong idempotency key is rejected before touching the database.
+        let long_key = "k".repeat(MAX_IDEMPOTENCY_KEY_BYTES + 1);
+        let too_long = queue
+            .enqueue(file_a.path(), Some(&long_key), None)
+            .await
+            .expect_err("overlong key should fail");
+        assert!(matches!(
+            too_long.downcast_ref::<EnqueueFailure>(),
+            Some(EnqueueFailure::InvalidIdempotencyKey)
+        ));
+
+        // Key reuse across paths inside the same workspace is a conflict.
+        let unique = Uuid::new_v4();
+        let key = format!("conflict-key-{}", unique);
+        let (first, created) = queue
+            .enqueue(file_a.path(), Some(&key), None)
+            .await
+            .expect("enqueue first keyed file");
+        assert!(created);
+        let sibling = file_a.create_sibling("Sibling.MD", b"other").await;
+        let conflict = queue
+            .enqueue(&sibling, Some(&key), None)
+            .await
+            .expect_err("key reuse across paths should conflict");
+        assert!(matches!(
+            conflict.downcast_ref::<EnqueueFailure>(),
+            Some(EnqueueFailure::IdempotencyKeyConflict)
+        ));
+
+        cleanup(&pool, &[first.id]).await;
+        file_a.cleanup().await;
+        file_b.cleanup().await;
     }
 
     #[tokio::test]
@@ -806,8 +1330,13 @@ mod tests {
             chunk_count: Some(4),
         }));
         let phases = runner.phases.clone();
-        let queue = IngestionQueue::new(pool.clone(), runner, base_config());
         let file = TestFile::create("MD").await;
+        let queue = IngestionQueue::new(
+            pool.clone(),
+            runner,
+            base_config(),
+            file.root().to_path_buf(),
+        );
 
         let key = format!("queue-key-{unique}");
         let (job, created) = queue
@@ -818,6 +1347,7 @@ mod tests {
         let source_path = job.source_path.clone().expect("original source path stored");
         assert!(source_path.ends_with(".MD"), "{source_path}");
         assert_eq!(job.file_path, normalize_path_str(Path::new(&source_path)));
+        assert_eq!(job.workspace_root, Some(normalize_path_str(file.root())));
         assert_eq!(job.status, "queued");
         make_due_oldest(&pool, job.id).await;
 
@@ -859,12 +1389,13 @@ mod tests {
         let Some((pool, _lock)) = test_pool().await else {
             return;
         };
+        let file = TestFile::create("pdf").await;
         let queue = IngestionQueue::new(
             pool.clone(),
             Arc::new(FakeRunner::err("simulated extraction failure")),
             base_config(),
+            file.root().to_path_buf(),
         );
-        let file = TestFile::create("pdf").await;
 
         let (job, _) = queue
             .enqueue(file.path(), None, Some(2))
@@ -918,10 +1449,207 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rerun_request_while_running_causes_second_pass() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let file = TestFile::create("md").await;
+        let runner = Arc::new(FakeRunner {
+            result: Ok(updated_report()),
+            delay: Duration::from_millis(1000),
+            phases: Arc::new(Mutex::new(Vec::new())),
+        });
+        let queue = IngestionQueue::new(
+            pool.clone(),
+            runner,
+            base_config(),
+            file.root().to_path_buf(),
+        );
+        let (job, created) = queue
+            .enqueue(file.path(), None, None)
+            .await
+            .expect("enqueue");
+        assert!(created);
+        make_due_oldest(&pool, job.id).await;
+
+        let worker_queue = queue.clone();
+        let task = tokio::spawn(async move {
+            worker_queue.process_next_job("rerun-worker").await
+        });
+
+        // Wait until the job is running, then submit a newer request for the
+        // same file (e.g. a panel save or overwrite while embeddings run).
+        let mut running = false;
+        for _ in 0..100 {
+            let current = queue
+                .get_job(&job.id)
+                .await
+                .expect("get")
+                .expect("row");
+            if current.status == "running" {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(running, "job should be claimed");
+        let (again, created_again) = queue
+            .enqueue(file.path(), None, None)
+            .await
+            .expect("enqueue rerun");
+        assert!(!created_again);
+        assert_eq!(again.id, job.id);
+        assert!(again.rerun_requested);
+
+        assert!(task.await.expect("join worker").expect("first pass"));
+        let requeued = queue
+            .get_job(&job.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(requeued.status, "queued");
+        assert_eq!(requeued.attempts, 0);
+        assert_eq!(requeued.progress, 0);
+        assert!(requeued.finished_at.is_none());
+
+        // The second pass runs against the fresh retry budget and succeeds.
+        assert!(queue
+            .process_next_job("rerun-worker")
+            .await
+            .expect("second pass"));
+        let done = queue
+            .get_job(&job.id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(done.status, "succeeded");
+        assert_eq!(done.attempts, 1);
+        assert_eq!(done.progress, 100);
+
+        cleanup(&pool, &[job.id]).await;
+        file.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_switch_cancels_running_job_and_scopes_queue() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let old_file = TestFile::create("md").await;
+        let new_workspace = TestFile::create("md").await;
+        let runner = Arc::new(FakeRunner {
+            result: Ok(ingested_report()),
+            delay: Duration::from_millis(1000),
+            phases: Arc::new(Mutex::new(Vec::new())),
+        });
+        let queue = IngestionQueue::new(
+            pool.clone(),
+            runner,
+            base_config(),
+            old_file.root().to_path_buf(),
+        );
+        let (old_job, _) = queue
+            .enqueue(old_file.path(), None, None)
+            .await
+            .expect("enqueue old");
+        make_due_oldest(&pool, old_job.id).await;
+
+        let worker_queue = queue.clone();
+        let task = tokio::spawn(async move {
+            worker_queue.process_next_job("workspace-worker").await
+        });
+        let mut running = false;
+        for _ in 0..100 {
+            let current = queue
+                .get_job(&old_job.id)
+                .await
+                .expect("get")
+                .expect("row");
+            if current.status == "running" {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(running, "old job should be running before switch");
+
+        queue
+            .switch_workspace(new_workspace.root())
+            .await
+            .expect("switch workspace");
+        let processed = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("workspace switch should cancel in-flight ingestion")
+            .expect("join worker")
+            .expect("process result");
+        assert!(processed);
+
+        // The old job is failed, not completed/requeued, and is hidden from
+        // the active-workspace API.
+        let raw_old = ingestion_job_repository::get_job(&pool, &old_job.id)
+            .await
+            .expect("get old")
+            .expect("row");
+        assert_eq!(raw_old.status, "failed");
+        assert_eq!(raw_old.stage, "failed");
+        assert!(raw_old.finished_at.is_some());
+        assert!(raw_old.locked_by.is_none());
+        assert!(raw_old
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Workspace changed"));
+        assert!(queue.get_job(&old_job.id).await.expect("scoped get").is_none());
+        assert!(queue
+            .list_jobs(None, 50)
+            .await
+            .expect("scoped list")
+            .iter()
+            .all(|job| job.id != old_job.id));
+
+        // Old-workspace paths cannot be enqueued into the new workspace.
+        let outside = queue
+            .enqueue(old_file.path(), None, None)
+            .await
+            .expect_err("old workspace path should be rejected");
+        assert!(matches!(
+            outside.downcast_ref::<EnqueueFailure>(),
+            Some(EnqueueFailure::SourceOutsideWorkspace(_))
+        ));
+
+        // Jobs inside the new workspace work normally.
+        let (new_job, created) = queue
+            .enqueue(new_workspace.path(), None, None)
+            .await
+            .expect("enqueue new");
+        assert!(created);
+        assert_eq!(
+            new_job.workspace_root.as_deref(),
+            Some(normalize_path_str(new_workspace.root()).as_str())
+        );
+        make_due_oldest(&pool, new_job.id).await;
+        assert!(queue
+            .process_next_job("workspace-worker")
+            .await
+            .expect("process new"));
+        let done = queue
+            .get_job(&new_job.id)
+            .await
+            .expect("get new")
+            .expect("row");
+        assert_eq!(done.status, "succeeded");
+
+        cleanup(&pool, &[old_job.id, new_job.id]).await;
+        old_file.cleanup().await;
+        new_workspace.cleanup().await;
+    }
+
+    #[tokio::test]
     async fn heartbeat_keeps_lease_alive_during_slow_ingestion() {
         let Some((pool, _lock)) = test_pool().await else {
             return;
         };
+        let file = TestFile::create("md").await;
         let runner = Arc::new(FakeRunner {
             result: Ok(ingested_report()),
             delay: Duration::from_millis(3500),
@@ -929,8 +1657,12 @@ mod tests {
         });
         let mut config = base_config();
         config.lease_secs = 2;
-        let queue = IngestionQueue::new(pool.clone(), runner, config);
-        let file = TestFile::create("md").await;
+        let queue = IngestionQueue::new(
+            pool.clone(),
+            runner,
+            config,
+            file.root().to_path_buf(),
+        );
 
         let (job, _) = queue
             .enqueue(file.path(), None, None)
@@ -939,7 +1671,9 @@ mod tests {
         make_due_oldest(&pool, job.id).await;
 
         let worker_queue = queue.clone();
-        let task = tokio::spawn(async move { worker_queue.process_next_job("hb-worker").await });
+        let task = tokio::spawn(async move {
+            worker_queue.process_next_job("hb-worker").await
+        });
 
         // Wait for the claim and remember the original lease deadline.
         let mut initial_lease = None;
@@ -993,13 +1727,18 @@ mod tests {
         let Some((pool, _lock)) = test_pool().await else {
             return;
         };
+        let file = TestFile::create("md").await;
         let runner = Arc::new(FakeRunner {
             result: Ok(ingested_report()),
             delay: Duration::from_secs(5),
             phases: Arc::new(Mutex::new(Vec::new())),
         });
-        let queue = IngestionQueue::new(pool.clone(), runner, base_config());
-        let file = TestFile::create("md").await;
+        let queue = IngestionQueue::new(
+            pool.clone(),
+            runner,
+            base_config(),
+            file.root().to_path_buf(),
+        );
         let (job, _) = queue
             .enqueue(file.path(), None, None)
             .await
@@ -1007,7 +1746,9 @@ mod tests {
         make_due_oldest(&pool, job.id).await;
 
         let worker_queue = queue.clone();
-        let task = tokio::spawn(async move { worker_queue.process_next_job("shutdown-worker").await });
+        let task = tokio::spawn(async move {
+            worker_queue.process_next_job("shutdown-worker").await
+        });
 
         let mut running = false;
         for _ in 0..100 {

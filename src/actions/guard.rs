@@ -137,7 +137,7 @@ pub fn strip_windows_prefix(path: &Path) -> PathBuf {
     }
 }
 
-fn is_within_root(target: &Path, root: &Path) -> bool {
+pub(crate) fn is_within_root(target: &Path, root: &Path) -> bool {
     let t = normalize_for_compare(target);
     let r = normalize_for_compare(root);
     t == r || t.starts_with(&format!("{}/", r.trim_end_matches('/')))

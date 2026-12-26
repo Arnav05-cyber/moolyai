@@ -225,6 +225,77 @@ pub struct UploadResponseDto {
 }
 
 #[derive(Debug, Serialize)]
+pub struct IngestJobDto {
+    pub id: Uuid,
+    pub file_path: String,
+    pub file_name: String,
+    pub file_type: Option<String>,
+    pub status: String,
+    pub stage: String,
+    pub progress: i32,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub outcome: Option<String>,
+    pub document_id: Option<Uuid>,
+    pub chunk_count: Option<i32>,
+    pub error: Option<String>,
+    pub queued_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+    pub next_attempt_at: DateTime<Utc>,
+}
+
+impl From<crate::models::ingestion_job::IngestionJob> for IngestJobDto {
+    fn from(job: crate::models::ingestion_job::IngestionJob) -> Self {
+        Self {
+            id: job.id,
+            file_path: job.file_path,
+            file_name: job.file_name,
+            file_type: job.file_type,
+            status: job.status,
+            stage: job.stage,
+            progress: job.progress,
+            attempts: job.attempts,
+            max_attempts: job.max_attempts,
+            outcome: job.outcome,
+            document_id: job.document_id,
+            chunk_count: job.chunk_count,
+            error: job.error,
+            queued_at: job.queued_at,
+            started_at: job.started_at,
+            finished_at: job.finished_at,
+            updated_at: job.updated_at,
+            next_attempt_at: job.next_attempt_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnqueueIngestRequest {
+    /// Workspace-relative path (or absolute path inside the active workspace).
+    pub path: String,
+    /// Optional caller-supplied idempotency key; repeating it returns the same job.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Optional retry budget override (1..=20).
+    #[serde(default)]
+    pub max_attempts: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnqueueIngestResponseDto {
+    pub job: IngestJobDto,
+    pub created: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IngestJobsQuery {
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ClearIndexResponseDto {
     pub deleted_documents: u64,
 }

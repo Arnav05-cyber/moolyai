@@ -21,6 +21,8 @@ pub struct IngestionJob {
     pub idempotency_key: Option<String>,
     pub file_path: String,
     pub source_path: Option<String>,
+    pub workspace_root: Option<String>,
+    pub rerun_requested: bool,
     pub file_name: String,
     pub file_type: Option<String>,
     pub status: String,

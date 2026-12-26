@@ -1,12 +1,14 @@
+use std::fmt;
+
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::models::ingestion_job::{
-    IngestionJob, INGEST_JOB_FAILED, INGEST_JOB_QUEUED, INGEST_STAGE_FAILED,
-    INGEST_STAGE_QUEUED,
+    IngestionJob, INGEST_JOB_FAILED, INGEST_JOB_QUEUED, INGEST_JOB_RUNNING, INGEST_JOB_SUCCEEDED,
+    INGEST_STAGE_FAILED, INGEST_STAGE_QUEUED,
 };
 
-const JOB_COLUMNS: &str = "id, idempotency_key, file_path, source_path, file_name, file_type, status, stage, progress, attempts, max_attempts, outcome, document_id, chunk_count, error, queued_at, started_at, finished_at, updated_at, next_attempt_at, locked_by, locked_at, lease_expires_at";
+const JOB_COLUMNS: &str = "id, idempotency_key, file_path, source_path, workspace_root, rerun_requested, file_name, file_type, status, stage, progress, attempts, max_attempts, outcome, document_id, chunk_count, error, queued_at, started_at, finished_at, updated_at, next_attempt_at, locked_by, locked_at, lease_expires_at";
 
 /// Lease duration is clamped to a sane range [1s, 24h].
 fn clamp_lease_secs(lease_secs: u64) -> f64 {
@@ -20,9 +22,50 @@ pub struct NewIngestionJob<'a> {
     /// Original-cased path used to read the file from disk; falls back to
     /// `file_path` when absent.
     pub source_path: Option<&'a str>,
+    /// Normalized workspace root the job belongs to, if known.
+    pub workspace_root: Option<&'a str>,
     pub file_name: &'a str,
     pub file_type: Option<&'a str>,
     pub max_attempts: i32,
+}
+
+/// Typed enqueue failures callers can distinguish (e.g. HTTP 409 for a key
+/// reused with a different file/workspace).
+#[derive(Debug)]
+pub enum EnqueueJobError {
+    Database(sqlx::Error),
+    IdempotencyKeyConflict {
+        key: String,
+        existing_file_path: String,
+        existing_workspace_root: Option<String>,
+    },
+}
+
+impl fmt::Display for EnqueueJobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EnqueueJobError::Database(err) => write!(f, "{err}"),
+            EnqueueJobError::IdempotencyKeyConflict { .. } => write!(
+                f,
+                "Idempotency key is already bound to a different file or workspace; use a new key"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EnqueueJobError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EnqueueJobError::Database(err) => Some(err),
+            EnqueueJobError::IdempotencyKeyConflict { .. } => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for EnqueueJobError {
+    fn from(err: sqlx::Error) -> Self {
+        EnqueueJobError::Database(err)
+    }
 }
 
 async fn fetch_job_by_idempotency_key(
@@ -49,26 +92,60 @@ async fn fetch_job_by_idempotency_key(
 async fn fetch_active_job_by_path(
     conn: &mut PgConnection,
     file_path: &str,
+    workspace_root: Option<&str>,
+    for_update: bool,
 ) -> Result<Option<IngestionJob>, sqlx::Error> {
+    let lock_clause = if for_update { " FOR UPDATE" } else { "" };
     let sql = format!(
         "SELECT {} FROM ingestion_jobs
-         WHERE file_path = $1 AND status IN ('queued', 'running')
+         WHERE file_path = $1
+           AND workspace_root IS NOT DISTINCT FROM $2
+           AND status IN ('queued', 'running')
          ORDER BY queued_at DESC, id DESC
-         LIMIT 1",
-        JOB_COLUMNS
+         LIMIT 1{}",
+        JOB_COLUMNS, lock_clause
     );
     sqlx::query_as::<_, IngestionJob>(&sql)
         .bind(file_path)
+        .bind(workspace_root)
         .fetch_optional(&mut *conn)
         .await
 }
 
+/// A reused job must belong to the same file path and workspace as the
+/// requested key/path; otherwise the caller reused a key for something else.
+fn ensure_reused_job_matches(
+    key: Option<&str>,
+    job: IngestionJob,
+    expected_path: &str,
+    expected_workspace: Option<&str>,
+) -> Result<IngestionJob, EnqueueJobError> {
+    if job.file_path != expected_path
+        || job.workspace_root.as_deref() != expected_workspace
+    {
+        if let Some(key) = key {
+            return Err(EnqueueJobError::IdempotencyKeyConflict {
+                key: key.to_string(),
+                existing_file_path: job.file_path,
+                existing_workspace_root: job.workspace_root,
+            });
+        }
+        // Without an idempotency key, active-path lookup is already scoped to
+        // the exact path/workspace, so this is an unexpected out-of-band row.
+        return Err(EnqueueJobError::Database(sqlx::Error::RowNotFound));
+    }
+    Ok(job)
+}
+
 /// Enqueue a job, honoring idempotency keys and deduplicating active work for
-/// the same file path. Returns `(job, created)`.
+/// the same file path/workspace. If an active job is already *running* and a
+/// new (non-idempotent) enqueue arrives for the same path, set
+/// `rerun_requested` so the worker performs another pass with the latest file
+/// contents instead of silently dropping the request. Returns `(job, created)`.
 pub async fn enqueue_job(
     pool: &PgPool,
     new: &NewIngestionJob<'_>,
-) -> Result<(IngestionJob, bool), sqlx::Error> {
+) -> Result<(IngestionJob, bool), EnqueueJobError> {
     let key = new
         .idempotency_key
         .map(str::trim)
@@ -85,21 +162,57 @@ pub async fn enqueue_job(
                 .execute(&mut *tx)
                 .await?;
         }
+        let path_lock = format!(
+            "ingestion-path:{}:{}",
+            new.workspace_root.unwrap_or(""),
+            new.file_path
+        );
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("ingestion-path:{}", new.file_path))
+            .bind(&path_lock)
             .execute(&mut *tx)
             .await?;
 
         if let Some(key) = key {
             if let Some(job) = fetch_job_by_idempotency_key(&mut *tx, key).await? {
+                let job = ensure_reused_job_matches(
+                    Some(key),
+                    job,
+                    new.file_path,
+                    new.workspace_root,
+                )?;
                 tx.commit().await?;
                 return Ok((job, false));
             }
         }
 
         // Even with a fresh idempotency key, never create a second active job
-        // for the same path; remember the key as an alias when deduplicating.
-        if let Some(active) = fetch_active_job_by_path(&mut *tx, new.file_path).await? {
+        // for the same path/workspace; remember the key as an alias when
+        // deduplicating and request a rerun if the active job is already
+        // running against potentially older file contents.
+        if let Some(active) = fetch_active_job_by_path(
+            &mut *tx,
+            new.file_path,
+            new.workspace_root,
+            true,
+        )
+        .await?
+        {
+            let mut active = active;
+            if active.status == INGEST_JOB_RUNNING && !active.rerun_requested {
+                let refreshed = sqlx::query_as::<_, IngestionJob>(&format!(
+                    "UPDATE ingestion_jobs
+                     SET rerun_requested = TRUE, updated_at = NOW()
+                     WHERE id = $1
+                     RETURNING {}",
+                    JOB_COLUMNS
+                ))
+                .bind(active.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(job) = refreshed {
+                    active = job;
+                }
+            }
             if let Some(key) = key {
                 sqlx::query(
                     "INSERT INTO ingestion_job_idempotency_aliases (idempotency_key, job_id)
@@ -113,6 +226,12 @@ pub async fn enqueue_job(
                 let job = fetch_job_by_idempotency_key(&mut *tx, key)
                     .await?
                     .unwrap_or(active);
+                let job = ensure_reused_job_matches(
+                    Some(key),
+                    job,
+                    new.file_path,
+                    new.workspace_root,
+                )?;
                 tx.commit().await?;
                 return Ok((job, false));
             }
@@ -122,8 +241,8 @@ pub async fn enqueue_job(
 
         let sql = format!(
             "INSERT INTO ingestion_jobs
-                (id, idempotency_key, file_path, source_path, file_name, file_type, max_attempts, status, stage, progress, next_attempt_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', 'queued', 0, NOW())
+                (id, idempotency_key, file_path, source_path, workspace_root, file_name, file_type, max_attempts, status, stage, progress, next_attempt_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', 'queued', 0, NOW())
              ON CONFLICT DO NOTHING
              RETURNING {}",
             JOB_COLUMNS
@@ -133,6 +252,7 @@ pub async fn enqueue_job(
             .bind(key)
             .bind(new.file_path)
             .bind(new.source_path)
+            .bind(new.workspace_root)
             .bind(new.file_name)
             .bind(new.file_type)
             .bind(new.max_attempts.clamp(1, 20))
@@ -147,18 +267,31 @@ pub async fn enqueue_job(
         // Conflict from an out-of-band writer: inspect again before retrying.
         if let Some(key) = key {
             if let Some(job) = fetch_job_by_idempotency_key(&mut *tx, key).await? {
+                let job = ensure_reused_job_matches(
+                    Some(key),
+                    job,
+                    new.file_path,
+                    new.workspace_root,
+                )?;
                 tx.commit().await?;
                 return Ok((job, false));
             }
         }
-        if let Some(active) = fetch_active_job_by_path(&mut *tx, new.file_path).await? {
+        if let Some(active) = fetch_active_job_by_path(
+            &mut *tx,
+            new.file_path,
+            new.workspace_root,
+            true,
+        )
+        .await?
+        {
             tx.commit().await?;
             return Ok((active, false));
         }
         tx.commit().await?;
     }
 
-    Err(sqlx::Error::RowNotFound)
+    Err(EnqueueJobError::Database(sqlx::Error::RowNotFound))
 }
 
 pub async fn get_job(pool: &PgPool, id: &Uuid) -> Result<Option<IngestionJob>, sqlx::Error> {
@@ -169,31 +302,17 @@ pub async fn get_job(pool: &PgPool, id: &Uuid) -> Result<Option<IngestionJob>, s
         .await
 }
 
-pub async fn get_job_by_idempotency_key(
-    pool: &PgPool,
-    key: &str,
-) -> Result<Option<IngestionJob>, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    fetch_job_by_idempotency_key(&mut conn, key).await
-}
-
-pub async fn get_active_job_by_path(
-    pool: &PgPool,
-    file_path: &str,
-) -> Result<Option<IngestionJob>, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    fetch_active_job_by_path(&mut conn, file_path).await
-}
-
 pub async fn list_jobs(
     pool: &PgPool,
     status: Option<&str>,
     limit: i64,
+    workspace_root: Option<&str>,
 ) -> Result<Vec<IngestionJob>, sqlx::Error> {
     let status = status.map(str::trim).filter(|s| !s.is_empty());
     let sql = format!(
         "SELECT {} FROM ingestion_jobs
          WHERE ($1::text IS NULL OR status = $1)
+           AND ($3::text IS NULL OR workspace_root = $3)
          ORDER BY queued_at DESC, id DESC
          LIMIT $2",
         JOB_COLUMNS
@@ -201,6 +320,7 @@ pub async fn list_jobs(
     sqlx::query_as::<_, IngestionJob>(&sql)
         .bind(status)
         .bind(limit.clamp(1, 200))
+        .bind(workspace_root)
         .fetch_all(pool)
         .await
 }
@@ -212,10 +332,23 @@ pub async fn list_jobs(
 /// fencing token (`<worker_id>:<uuid>`) stored in `locked_by`; every later
 /// mutation must present that exact token, so an old attempt can never mutate
 /// a newer attempt of the same job even under the same worker ID.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn claim_next_job(
     pool: &PgPool,
     worker_id: &str,
     lease_secs: u64,
+) -> Result<Option<IngestionJob>, sqlx::Error> {
+    claim_next_job_in_workspace(pool, worker_id, lease_secs, None).await
+}
+
+/// Claim the oldest due queued job, optionally restricted to jobs belonging
+/// to `workspace_root`. Workers pass their active workspace so queued jobs
+/// left behind by another workspace are never picked up.
+pub async fn claim_next_job_in_workspace(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_secs: u64,
+    workspace_root: Option<&str>,
 ) -> Result<Option<IngestionJob>, sqlx::Error> {
     let claim_token = format!("{}:{}", worker_id, Uuid::new_v4());
     let lease = clamp_lease_secs(lease_secs);
@@ -233,6 +366,7 @@ pub async fn claim_next_job(
          WHERE id = (
              SELECT id FROM ingestion_jobs
              WHERE status = 'queued' AND next_attempt_at <= NOW()
+               AND ($3::text IS NULL OR workspace_root = $3)
              ORDER BY next_attempt_at ASC, queued_at ASC
              FOR UPDATE SKIP LOCKED
              LIMIT 1
@@ -243,6 +377,7 @@ pub async fn claim_next_job(
     sqlx::query_as::<_, IngestionJob>(&sql)
         .bind(claim_token)
         .bind(lease)
+        .bind(workspace_root)
         .fetch_optional(pool)
         .await
 }
@@ -300,6 +435,10 @@ pub async fn extend_job_lease(
     Ok(result.rows_affected() > 0)
 }
 
+/// Mark a running job succeeded, or requeue it in place when a newer rerun
+/// request arrived while the attempt was running. The rerun gets a fresh
+/// retry budget and starts from `queued` so the worker reads the latest file
+/// contents. Returns the updated row, or `None` if the claim token was lost.
 pub async fn complete_job(
     pool: &PgPool,
     id: &Uuid,
@@ -307,31 +446,41 @@ pub async fn complete_job(
     outcome: &str,
     document_id: Option<Uuid>,
     chunk_count: Option<i32>,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
+) -> Result<Option<IngestionJob>, sqlx::Error> {
+    let sql = format!(
         "UPDATE ingestion_jobs
-         SET status = 'succeeded',
-             stage = 'done',
-             progress = 100,
-             outcome = $3,
-             document_id = $4,
-             chunk_count = $5,
+         SET status = CASE WHEN rerun_requested THEN $3 ELSE $4 END,
+             stage = CASE WHEN rerun_requested THEN $5 ELSE $6 END,
+             progress = CASE WHEN rerun_requested THEN 0 ELSE 100 END,
+             attempts = CASE WHEN rerun_requested THEN 0 ELSE attempts END,
+             outcome = CASE WHEN rerun_requested THEN NULL ELSE $7 END,
+             document_id = CASE WHEN rerun_requested THEN NULL ELSE $8 END,
+             chunk_count = CASE WHEN rerun_requested THEN NULL ELSE $9 END,
              error = NULL,
-             finished_at = NOW(),
+             finished_at = CASE WHEN rerun_requested THEN NULL ELSE NOW() END,
+             started_at = CASE WHEN rerun_requested THEN NULL ELSE started_at END,
+             next_attempt_at = CASE WHEN rerun_requested THEN NOW() ELSE next_attempt_at END,
+             rerun_requested = FALSE,
              updated_at = NOW(),
              locked_by = NULL,
              locked_at = NULL,
              lease_expires_at = NULL
-         WHERE id = $1 AND status = 'running' AND locked_by = $2",
-    )
-    .bind(id)
-    .bind(claim_token)
-    .bind(outcome)
-    .bind(document_id)
-    .bind(chunk_count)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
+         WHERE id = $1 AND status = 'running' AND locked_by = $2
+         RETURNING {}",
+        JOB_COLUMNS
+    );
+    sqlx::query_as::<_, IngestionJob>(&sql)
+        .bind(id)
+        .bind(claim_token)
+        .bind(INGEST_JOB_QUEUED)
+        .bind(INGEST_JOB_SUCCEEDED)
+        .bind(INGEST_STAGE_QUEUED)
+        .bind("done")
+        .bind(outcome)
+        .bind(document_id)
+        .bind(chunk_count)
+        .fetch_optional(pool)
+        .await
 }
 
 /// Record a failed attempt: requeue with exponential backoff
@@ -339,6 +488,11 @@ pub async fn complete_job(
 /// budget remains, otherwise transition to terminal `failed`. The backoff
 /// deadline is computed from DB `NOW()` in the same fenced UPDATE so there is
 /// no separate read or application-clock skew.
+///
+/// If a rerun was requested while this (final) attempt was running, transition
+/// back to `queued` with a fresh retry budget instead of dropping the newer
+/// request. Any requeue clears `rerun_requested` because the next attempt
+/// reads the latest file contents.
 pub async fn fail_job_attempt(
     pool: &PgPool,
     id: &Uuid,
@@ -349,15 +503,33 @@ pub async fn fail_job_attempt(
     let base = retry_base_secs.clamp(1, 86_400) as f64;
     let sql = format!(
         "UPDATE ingestion_jobs
-         SET status = CASE WHEN attempts < max_attempts THEN $3 ELSE $4 END,
-             stage = CASE WHEN attempts < max_attempts THEN $5 ELSE $6 END,
-             progress = CASE WHEN attempts < max_attempts THEN 0 ELSE progress END,
+         SET status = CASE
+                 WHEN attempts < max_attempts OR rerun_requested THEN $3
+                 ELSE $4
+             END,
+             stage = CASE
+                 WHEN attempts < max_attempts OR rerun_requested THEN $5
+                 ELSE $6
+             END,
+             progress = CASE
+                 WHEN attempts < max_attempts OR rerun_requested THEN 0
+                 ELSE progress
+             END,
+             attempts = CASE
+                 WHEN attempts >= max_attempts AND rerun_requested THEN 0
+                 ELSE attempts
+             END,
              next_attempt_at = CASE
                  WHEN attempts < max_attempts THEN
                      NOW() + make_interval(secs => LEAST($7::double precision * POWER(2, LEAST(GREATEST(attempts - 1, 0), 20)), 3600))
+                 WHEN rerun_requested THEN NOW()
                  ELSE next_attempt_at
              END,
-             finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE NOW() END,
+             finished_at = CASE
+                 WHEN attempts < max_attempts OR rerun_requested THEN NULL
+                 ELSE NOW()
+             END,
+             rerun_requested = FALSE,
              error = $8,
              updated_at = NOW(),
              locked_by = NULL,
@@ -380,6 +552,85 @@ pub async fn fail_job_attempt(
         .await
 }
 
+/// Terminally fail a running job without consuming further retry budget,
+/// e.g. when the workspace changed while it was running or its source path
+/// resolved outside the active workspace. Fenced by the exact claim token.
+pub async fn fail_job(
+    pool: &PgPool,
+    id: &Uuid,
+    claim_token: &str,
+    error: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE ingestion_jobs
+         SET status = 'failed',
+             stage = 'failed',
+             error = $3,
+             rerun_requested = FALSE,
+             finished_at = NOW(),
+             updated_at = NOW(),
+             locked_by = NULL,
+             locked_at = NULL,
+             lease_expires_at = NULL
+         WHERE id = $1 AND status = 'running' AND locked_by = $2",
+    )
+    .bind(id)
+    .bind(claim_token)
+    .bind(error)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Fail queued/running jobs that belong to a different workspace, used when
+/// the watched folder changes or the server starts in a new workspace.
+pub async fn fail_jobs_outside_workspace(
+    pool: &PgPool,
+    workspace_root: &str,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE ingestion_jobs
+         SET status = 'failed',
+             stage = 'failed',
+             error = 'Workspace changed before job completed',
+             rerun_requested = FALSE,
+             finished_at = NOW(),
+             updated_at = NOW(),
+             locked_by = NULL,
+             locked_at = NULL,
+             lease_expires_at = NULL
+         WHERE status IN ('queued', 'running')
+           AND workspace_root IS DISTINCT FROM $1",
+    )
+    .bind(workspace_root)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Fail a still-queued job, e.g. when the workspace changes while its enqueue
+/// transaction is in flight.
+pub async fn fail_queued_job(pool: &PgPool, id: &Uuid, error: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE ingestion_jobs
+         SET status = 'failed',
+             stage = 'failed',
+             error = $2,
+             rerun_requested = FALSE,
+             finished_at = NOW(),
+             updated_at = NOW(),
+             locked_by = NULL,
+             locked_at = NULL,
+             lease_expires_at = NULL
+         WHERE id = $1 AND status = 'queued'",
+    )
+    .bind(id)
+    .bind(error)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Release a claimed job back to the queue without consuming an attempt, e.g.
 /// when the server shuts down while ingestion is in flight. Fenced by the
 /// exact claim token so a stale worker cannot release another attempt.
@@ -397,6 +648,7 @@ pub async fn release_job(
              attempts = GREATEST(attempts - 1, 0),
              next_attempt_at = NOW(),
              error = $3,
+             rerun_requested = FALSE,
              updated_at = NOW(),
              locked_by = NULL,
              locked_at = NULL,
@@ -419,6 +671,8 @@ pub async fn recover_stale_jobs(pool: &PgPool) -> Result<(u64, u64), sqlx::Error
          SET status = 'queued',
              stage = 'queued',
              progress = 0,
+             attempts = CASE WHEN attempts >= max_attempts THEN 0 ELSE attempts END,
+             rerun_requested = FALSE,
              next_attempt_at = NOW(),
              error = 'Worker lease expired before completion',
              updated_at = NOW(),
@@ -428,7 +682,7 @@ pub async fn recover_stale_jobs(pool: &PgPool) -> Result<(u64, u64), sqlx::Error
          WHERE status = 'running'
            AND lease_expires_at IS NOT NULL
            AND lease_expires_at < NOW()
-           AND attempts < max_attempts",
+           AND (attempts < max_attempts OR rerun_requested)",
     )
     .execute(pool)
     .await?
@@ -438,6 +692,7 @@ pub async fn recover_stale_jobs(pool: &PgPool) -> Result<(u64, u64), sqlx::Error
         "UPDATE ingestion_jobs
          SET status = 'failed',
              stage = 'failed',
+             rerun_requested = FALSE,
              finished_at = NOW(),
              error = 'Worker lease expired and retry budget exhausted',
              updated_at = NOW(),
@@ -447,7 +702,8 @@ pub async fn recover_stale_jobs(pool: &PgPool) -> Result<(u64, u64), sqlx::Error
          WHERE status = 'running'
            AND lease_expires_at IS NOT NULL
            AND lease_expires_at < NOW()
-           AND attempts >= max_attempts",
+           AND attempts >= max_attempts
+           AND NOT rerun_requested",
     )
     .execute(pool)
     .await?
@@ -531,6 +787,7 @@ mod tests {
             idempotency_key: Some(&key),
             file_path: &path,
             source_path: Some("C:/Test/Ingest.PDF"),
+            workspace_root: Some("/test"),
             file_name: "ingest.pdf",
             file_type: Some("pdf"),
             max_attempts: 3,
@@ -565,6 +822,7 @@ mod tests {
                 idempotency_key: Some(&other_key),
                 file_path: &path,
                 source_path: None,
+                workspace_root: Some("/test"),
                 file_name: "ingest.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -584,6 +842,7 @@ mod tests {
                 idempotency_key: None,
                 file_path: &path,
                 source_path: None,
+                workspace_root: Some("/test"),
                 file_name: "ingest.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -612,6 +871,7 @@ mod tests {
                 idempotency_key: Some(&other_key),
                 file_path: &path,
                 source_path: None,
+                workspace_root: Some("/test"),
                 file_name: "ingest.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -631,6 +891,7 @@ mod tests {
                 idempotency_key: None,
                 file_path: &path,
                 source_path: None,
+                workspace_root: Some("/test"),
                 file_name: "ingest.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -661,6 +922,7 @@ mod tests {
             idempotency_key: Some(&key1),
             file_path: &path,
             source_path: None,
+            workspace_root: Some("/test"),
             file_name: "race.pdf",
             file_type: Some("pdf"),
             max_attempts: 3,
@@ -670,6 +932,7 @@ mod tests {
             idempotency_key: Some(&key2),
             file_path: &path,
             source_path: None,
+            workspace_root: Some("/test"),
             file_name: "race.pdf",
             file_type: Some("pdf"),
             max_attempts: 3,
@@ -713,6 +976,7 @@ mod tests {
                 idempotency_key: Some(&key),
                 file_path: &path,
                 source_path: None,
+                workspace_root: Some("/test"),
                 file_name: "flow.md",
                 file_type: Some("md"),
                 max_attempts: 2,
@@ -773,15 +1037,18 @@ mod tests {
             assert!(!extend_job_lease(&pool, &claimed.id, bad_token, 60)
                 .await
                 .expect("intruder heartbeat"));
-            assert!(!complete_job(&pool, &claimed.id, bad_token, "ingested", None, Some(3))
+            assert!(complete_job(&pool, &claimed.id, bad_token, "ingested", None, Some(3))
                 .await
-                .expect("intruder complete"));
+                .expect("intruder complete")
+                .is_none());
         }
 
         let doc_id = Uuid::new_v4();
-        assert!(complete_job(&pool, &claimed.id, &token, "updated", Some(doc_id), Some(7))
+        let completed = complete_job(&pool, &claimed.id, &token, "updated", Some(doc_id), Some(7))
             .await
-            .expect("complete"));
+            .expect("complete")
+            .expect("completed row");
+        assert_eq!(completed.status, "succeeded");
         let done = get_job(&pool, &claimed.id).await.expect("get").expect("row");
         assert_eq!(done.status, "succeeded");
         assert_eq!(done.stage, "done");
@@ -794,10 +1061,19 @@ mod tests {
         assert!(done.locked_by.is_none());
         assert!(done.is_terminal());
 
-        let listed = list_jobs(&pool, Some("succeeded"), 200).await.expect("list");
+        let listed = list_jobs(&pool, Some("succeeded"), 200, Some("/test"))
+            .await
+            .expect("list");
         assert!(listed.iter().any(|j| j.id == id));
-        let failed_list = list_jobs(&pool, Some("failed"), 200).await.expect("list");
+        let failed_list = list_jobs(&pool, Some("failed"), 200, Some("/test"))
+            .await
+            .expect("list");
         assert!(!failed_list.iter().any(|j| j.id == id));
+        // Listing is scoped to the active workspace.
+        let other_workspace = list_jobs(&pool, None, 200, Some("/test/other"))
+            .await
+            .expect("scoped list");
+        assert!(!other_workspace.iter().any(|j| j.id == id));
 
         cleanup(&pool, &[id]).await;
     }
@@ -817,6 +1093,7 @@ mod tests {
                 idempotency_key: None,
                 file_path: &path,
                 source_path: None,
+                workspace_root: Some("/test"),
                 file_name: "retry.pdf",
                 file_type: Some("pdf"),
                 max_attempts: 3,
@@ -878,9 +1155,10 @@ mod tests {
             .await
             .expect("old token fail")
             .is_none());
-        assert!(!complete_job(&pool, &id, &token, "ingested", None, Some(1))
+        assert!(complete_job(&pool, &id, &token, "ingested", None, Some(1))
             .await
-            .expect("old token complete"));
+            .expect("old token complete")
+            .is_none());
         assert!(!update_job_progress(&pool, &id, &token, "storing", 99)
             .await
             .expect("old token progress"));
@@ -953,6 +1231,7 @@ mod tests {
                     idempotency_key: None,
                     file_path: path,
                     source_path: None,
+                    workspace_root: Some("/test"),
                     file_name: "stale.pdf",
                     file_type: Some("pdf"),
                     max_attempts,
@@ -1015,15 +1294,17 @@ mod tests {
         assert_eq!(reclaimed.progress, 5);
         let new_token = reclaimed.locked_by.clone().expect("new token");
         assert_ne!(old_token, new_token);
-        assert!(!complete_job(&pool, &id_a, &old_token, "ingested", None, Some(1))
+        assert!(complete_job(&pool, &id_a, &old_token, "ingested", None, Some(1))
             .await
-            .expect("old token complete"));
+            .expect("old token complete")
+            .is_none());
         assert!(!update_job_progress(&pool, &id_a, &old_token, "storing", 99)
             .await
             .expect("old token progress"));
         assert!(complete_job(&pool, &id_a, &new_token, "ingested", None, Some(2))
             .await
-            .expect("new token complete"));
+            .expect("new token complete")
+            .is_some());
 
         cleanup(&pool, &[id_a, id_b]).await;
     }
@@ -1043,6 +1324,7 @@ mod tests {
                 idempotency_key: None,
                 file_path: &path,
                 source_path: Some("C:/Test/Release.MD"),
+                workspace_root: Some("/test"),
                 file_name: "Release.MD",
                 file_type: Some("markdown"),
                 max_attempts: 1,
@@ -1097,6 +1379,397 @@ mod tests {
         assert!(release_job(&pool, &id, &new_token, "valid release")
             .await
             .expect("new release"));
+        cleanup(&pool, &[id]).await;
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_is_bound_to_file_path_and_workspace() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let unique = Uuid::new_v4();
+        let key = format!("bound-key-{}", unique);
+        let path_a = format!("/test/key-a-{}.md", unique);
+        let path_b = format!("/test/key-b-{}.md", unique);
+        let id_a = Uuid::new_v4();
+        let (first, created) = enqueue_job(
+            &pool,
+            &NewIngestionJob {
+                id: id_a,
+                idempotency_key: Some(&key),
+                file_path: &path_a,
+                source_path: None,
+                workspace_root: Some("/test"),
+                file_name: "key-a.md",
+                file_type: Some("markdown"),
+                max_attempts: 3,
+            },
+        )
+        .await
+        .expect("enqueue first");
+        assert!(created);
+        assert_eq!(first.id, id_a);
+
+        // Reusing the key for a different file is a conflict, not a silent
+        // success for the unrelated first job.
+        let id_b = Uuid::new_v4();
+        let conflict = enqueue_job(
+            &pool,
+            &NewIngestionJob {
+                id: id_b,
+                idempotency_key: Some(&key),
+                file_path: &path_b,
+                source_path: None,
+                workspace_root: Some("/test"),
+                file_name: "key-b.md",
+                file_type: Some("markdown"),
+                max_attempts: 3,
+            },
+        )
+        .await
+        .expect_err("cross-path key reuse must conflict");
+        match conflict {
+            EnqueueJobError::IdempotencyKeyConflict {
+                key: conflict_key,
+                existing_file_path,
+                existing_workspace_root,
+            } => {
+                assert_eq!(conflict_key, key);
+                assert_eq!(existing_file_path, path_a);
+                assert_eq!(existing_workspace_root.as_deref(), Some("/test"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(get_job(&pool, &id_b).await.expect("get b").is_none());
+
+        // The same path under a different workspace is also a different job
+        // identity; reusing the key across workspaces conflicts.
+        let conflict_workspace = enqueue_job(
+            &pool,
+            &NewIngestionJob {
+                id: Uuid::new_v4(),
+                idempotency_key: Some(&key),
+                file_path: &path_a,
+                source_path: None,
+                workspace_root: Some("/test/other"),
+                file_name: "key-a.md",
+                file_type: Some("markdown"),
+                max_attempts: 3,
+            },
+        )
+        .await
+        .expect_err("cross-workspace key reuse must conflict");
+        assert!(matches!(
+            conflict_workspace,
+            EnqueueJobError::IdempotencyKeyConflict { .. }
+        ));
+
+        // Same key + same path + same workspace stays idempotent.
+        let (again, created_again) = enqueue_job(
+            &pool,
+            &NewIngestionJob {
+                id: Uuid::new_v4(),
+                idempotency_key: Some(&key),
+                file_path: &path_a,
+                source_path: None,
+                workspace_root: Some("/test"),
+                file_name: "key-a.md",
+                file_type: Some("markdown"),
+                max_attempts: 3,
+            },
+        )
+        .await
+        .expect("idempotent retry");
+        assert!(!created_again);
+        assert_eq!(again.id, id_a);
+
+        cleanup(&pool, &[id_a]).await;
+    }
+
+    #[tokio::test]
+    async fn rerun_requested_requeues_after_success_with_fresh_budget() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let unique = Uuid::new_v4();
+        let path = format!("/test/rerun-{}.md", unique);
+        let id = Uuid::new_v4();
+        let new = NewIngestionJob {
+            id,
+            idempotency_key: None,
+            file_path: &path,
+            source_path: Some("C:/Test/Rerun.MD"),
+            workspace_root: Some("/test"),
+            file_name: "Rerun.MD",
+            file_type: Some("markdown"),
+            max_attempts: 2,
+        };
+        enqueue_job(&pool, &new).await.expect("enqueue");
+        make_due_oldest(&pool, id).await;
+        let worker = format!("rerun-worker-{}", unique);
+        let claimed = claim_next_job(&pool, &worker, 60)
+            .await
+            .expect("claim")
+            .expect("due job");
+        let token = claimed.locked_by.clone().expect("claim token");
+        assert_eq!(claimed.attempts, 1);
+        assert!(!claimed.rerun_requested);
+
+        // A second unkeyed enqueue for the same path while the job is running
+        // must schedule another pass rather than being dropped.
+        let (again, created) = enqueue_job(
+            &pool,
+            &NewIngestionJob {
+                id: Uuid::new_v4(),
+                ..new
+            },
+        )
+        .await
+        .expect("enqueue rerun");
+        assert!(!created);
+        assert_eq!(again.id, id);
+        assert!(again.rerun_requested);
+
+        // Finishing the first pass requeues the job instead of marking it
+        // succeeded against the now-stale file contents.
+        let requeued = complete_job(&pool, &id, &token, "updated", Some(Uuid::new_v4()), Some(4))
+            .await
+            .expect("complete first pass")
+            .expect("updated job");
+        assert_eq!(requeued.status, "queued");
+        assert_eq!(requeued.stage, "queued");
+        assert_eq!(requeued.progress, 0);
+        assert_eq!(requeued.attempts, 0);
+        assert!(!requeued.rerun_requested);
+        assert!(requeued.outcome.is_none());
+        assert!(requeued.document_id.is_none());
+        assert!(requeued.chunk_count.is_none());
+        assert!(requeued.finished_at.is_none());
+        assert!(requeued.locked_by.is_none());
+
+        // The fresh pass gets a full retry budget and the original outcome.
+        make_due_oldest(&pool, id).await;
+        let second = claim_next_job(&pool, &worker, 60)
+            .await
+            .expect("reclaim")
+            .expect("requeued job");
+        assert_eq!(second.id, id);
+        assert_eq!(second.attempts, 1);
+        let token2 = second.locked_by.clone().expect("claim token 2");
+        let done = complete_job(&pool, &id, &token2, "ingested", Some(Uuid::new_v4()), Some(5))
+            .await
+            .expect("complete second pass")
+            .expect("completed job");
+        assert_eq!(done.status, "succeeded");
+        assert_eq!(done.stage, "done");
+        assert_eq!(done.progress, 100);
+        assert_eq!(done.outcome.as_deref(), Some("ingested"));
+        assert_eq!(done.chunk_count, Some(5));
+        assert!(done.finished_at.is_some());
+
+        cleanup(&pool, &[id]).await;
+    }
+
+    #[tokio::test]
+    async fn rerun_requested_restores_budget_after_exhausted_failure() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let unique = Uuid::new_v4();
+        let path = format!("/test/rerun-fail-{}.md", unique);
+        let id = Uuid::new_v4();
+        let new = NewIngestionJob {
+            id,
+            idempotency_key: None,
+            file_path: &path,
+            source_path: None,
+            workspace_root: Some("/test"),
+            file_name: "rerun-fail.md",
+            file_type: Some("markdown"),
+            max_attempts: 1,
+        };
+        enqueue_job(&pool, &new).await.expect("enqueue");
+        make_due_oldest(&pool, id).await;
+        let worker = format!("rerun-fail-worker-{}", unique);
+        let claimed = claim_next_job(&pool, &worker, 60)
+            .await
+            .expect("claim")
+            .expect("due job");
+        let token = claimed.locked_by.clone().expect("claim token");
+
+        let (again, _) = enqueue_job(
+            &pool,
+            &NewIngestionJob {
+                id: Uuid::new_v4(),
+                ..new
+            },
+        )
+        .await
+        .expect("enqueue rerun");
+        assert!(again.rerun_requested);
+
+        // The failing attempt has exhausted its budget, but the newer rerun
+        // request earns a fresh queued attempt instead of terminal failure.
+        let retried = fail_job_attempt(&pool, &id, &token, "old content failed", 30)
+            .await
+            .expect("fail attempt")
+            .expect("requeued row");
+        assert_eq!(retried.status, "queued");
+        assert_eq!(retried.stage, "queued");
+        assert_eq!(retried.progress, 0);
+        assert_eq!(retried.attempts, 0);
+        assert!(!retried.rerun_requested);
+        assert!(retried.finished_at.is_none());
+        assert!(retried.error.as_deref().unwrap_or_default().contains("old content failed"));
+
+        make_due_oldest(&pool, id).await;
+        let second = claim_next_job(&pool, &worker, 60)
+            .await
+            .expect("reclaim")
+            .expect("requeued job");
+        assert_eq!(second.id, id);
+        assert_eq!(second.attempts, 1);
+        let token2 = second.locked_by.clone().expect("claim token 2");
+        let done = complete_job(&pool, &id, &token2, "ingested", None, Some(2))
+            .await
+            .expect("complete")
+            .expect("completed job");
+        assert_eq!(done.status, "succeeded");
+        assert_eq!(done.error, None);
+
+        cleanup(&pool, &[id]).await;
+    }
+
+    #[tokio::test]
+    async fn workspace_claims_and_foreign_job_cleanup_are_scoped() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let unique = Uuid::new_v4();
+        let old_queued_id = Uuid::new_v4();
+        let old_running_id = Uuid::new_v4();
+        let new_id = Uuid::new_v4();
+        let old_queued_path = format!("/test/old-queued-{}.md", unique);
+        let old_running_path = format!("/test/old-running-{}.md", unique);
+        let new_path = format!("/test/new-{}.md", unique);
+        for (id, path, root, name) in [
+            (old_queued_id, old_queued_path.as_str(), "/test/old", "old-queued.md"),
+            (old_running_id, old_running_path.as_str(), "/test/old", "old-running.md"),
+            (new_id, new_path.as_str(), "/test/new", "new.md"),
+        ] {
+            enqueue_job(
+                &pool,
+                &NewIngestionJob {
+                    id,
+                    idempotency_key: None,
+                    file_path: path,
+                    source_path: None,
+                    workspace_root: Some(root),
+                    file_name: name,
+                    file_type: Some("markdown"),
+                    max_attempts: 3,
+                },
+            )
+            .await
+            .expect("enqueue");
+        }
+        make_due_oldest(&pool, old_running_id).await;
+        make_due_oldest(&pool, new_id).await;
+
+        // An old-workspace claim ignores the newer workspace job even when it
+        // is due earlier.
+        let worker = format!("ws-worker-{}", unique);
+        let claimed_old = claim_next_job_in_workspace(&pool, &worker, 60, Some("/test/old"))
+            .await
+            .expect("claim old")
+            .expect("old job");
+        assert_eq!(claimed_old.id, old_running_id);
+        let claimed_new = claim_next_job_in_workspace(&pool, &worker, 60, Some("/test/new"))
+            .await
+            .expect("claim new")
+            .expect("new job");
+        assert_eq!(claimed_new.id, new_id);
+
+        // Switching to the new workspace fails both queued and running jobs
+        // from the old workspace, leaving the active workspace's job alone.
+        let failed = fail_jobs_outside_workspace(&pool, "/test/new")
+            .await
+            .expect("fail outside workspace");
+        assert_eq!(failed, 2);
+        for id in [old_queued_id, old_running_id] {
+            let job = get_job(&pool, &id).await.expect("get old").expect("row");
+            assert_eq!(job.status, "failed");
+            assert_eq!(job.stage, "failed");
+            assert!(job.finished_at.is_some());
+            assert!(job.locked_by.is_none());
+            assert!(job
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Workspace changed"));
+        }
+        let running_new = get_job(&pool, &new_id).await.expect("get new").expect("row");
+        assert_eq!(running_new.status, "running");
+
+        let failed_again = fail_jobs_outside_workspace(&pool, "/test/new")
+            .await
+            .expect("idempotent cleanup");
+        assert_eq!(failed_again, 0);
+
+        cleanup(&pool, &[old_queued_id, old_running_id, new_id]).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_fail_job_is_fenced_by_claim_token() {
+        let Some((pool, _lock)) = test_pool().await else {
+            return;
+        };
+        let unique = Uuid::new_v4();
+        let path = format!("/test/fail-{}.md", unique);
+        let id = Uuid::new_v4();
+        enqueue_job(
+            &pool,
+            &NewIngestionJob {
+                id,
+                idempotency_key: None,
+                file_path: &path,
+                source_path: None,
+                workspace_root: Some("/test"),
+                file_name: "fail.md",
+                file_type: Some("markdown"),
+                max_attempts: 3,
+            },
+        )
+        .await
+        .expect("enqueue");
+        make_due_oldest(&pool, id).await;
+        let claimed = claim_next_job(&pool, "fail-worker", 60)
+            .await
+            .expect("claim")
+            .expect("due job");
+        let token = claimed.locked_by.clone().expect("claim token");
+
+        assert!(!fail_job(&pool, &id, "intruder", "not allowed")
+            .await
+            .expect("wrong token"));
+        assert!(fail_job(&pool, &id, &token, "source escaped workspace")
+            .await
+            .expect("fail"));
+        let failed = get_job(&pool, &id).await.expect("get").expect("row");
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.stage, "failed");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("source escaped workspace")
+        );
+        assert!(failed.finished_at.is_some());
+        assert!(failed.locked_by.is_none());
+        assert!(
+            !fail_job(&pool, &id, &token, "second fail")
+                .await
+                .expect("already terminal")
+        );
+
         cleanup(&pool, &[id]).await;
     }
 }
